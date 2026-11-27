@@ -67,7 +67,7 @@ github.com/kr/text
 ## explicit; go 1.26.0
 github.com/longhorn/go-common-libs/exec
 github.com/longhorn/go-common-libs/types
-# github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf
+# github.com/longhorn/types v0.0.0-20261127075756-0709e8b22887
 ## explicit; go 1.26.0
 github.com/longhorn/types/pkg/generated/enginerpc
 github.com/longhorn/types/pkg/generated/imrpc

@@ -879,9 +879,10 @@ func TestLVMDiskDeleteRemovesEmptyThinPool(t *testing.T) {
 	}
 }
 
-func TestLVMDiskGetReportsGrowableCapacity(t *testing.T) {
-	// A 10 GiB pool, half used, in a 100 GiB group with 50 GiB free: the pool
-	// can take 45 GiB more, so the disk reports 55 GiB without touching it.
+func TestLVMDiskGetGrowsThinPool(t *testing.T) {
+	// A 10 GiB pool, half used, in a 100 GiB group with 50 GiB free: the
+	// refresh extends the pool by 45 GiB, keeping the 5 GiB reserve, so new
+	// capacity the administrator added is usable without further action.
 	pool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"10737418240","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"50.00"}]}]}`, ThinPoolName)
 	executor := &fakeExecutor{outputs: map[string]string{
 		lvmPVListAllPrefix():             lvmPVLine("/dev/sdb", "longhorn-vg-a"),
@@ -894,30 +895,32 @@ func TestLVMDiskGetReportsGrowableCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiskGet failed: %v", err)
 	}
-	if slicesContainPrefix(executor.calls, "lvextend") {
-		t.Fatalf("DiskGet must not modify the thin pool: %v", executor.calls)
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvextend", "-y", "-L", "+48318382080b", "longhorn-vg-a/"+ThinPoolName)) {
+		t.Fatalf("DiskGet did not extend the thin pool into the free capacity: %v", executor.calls)
 	}
 	if diskInfo.TotalSize != 59055800320 || diskInfo.FreeSize != 59055800320-5368709120 {
 		t.Fatalf("unexpected capacity with growable volume group space: %+v", diskInfo)
 	}
 }
 
-func TestGetOrCreateThinPoolGrowsIntoFreeCapacity(t *testing.T) {
-	pool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"10737418240","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"0.00"}]}]}`, ThinPoolName)
-	executor := &fakeExecutor{outputs: map[string]string{
-		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 1),
-		lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-a && lv_name="+ThinPoolName, "-o", lvmLogicalVolumeFields): pool,
-	}}
+func TestEnsureThinPoolGrowsIntoFreeCapacity(t *testing.T) {
+	executor := &fakeExecutor{}
+	// The 100 GiB volume group of lvmVGLine, with half of it free.
+	vg := &lvmVG{Name: "longhorn-vg-a", UUID: "VG-1", Size: 107374182400, Free: 53687091200, ExtentSize: 4194304}
+	pool := &LogicalVolume{VGName: "longhorn-vg-a", Name: ThinPoolName, Size: 10737418240, Active: true, Attr: "twi-a-tz--"}
 
-	grown, err := GetOrCreateThinPool(executor, "longhorn-vg-a")
+	grown, err := ensureThinPool(executor, vg, pool)
 	if err != nil {
-		t.Fatalf("GetOrCreateThinPool failed: %v", err)
+		t.Fatalf("ensureThinPool failed: %v", err)
 	}
 	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvextend", "-y", "-L", "+48318382080b", "longhorn-vg-a/"+ThinPoolName)) {
 		t.Fatalf("the pool was not extended into the free capacity: %v", executor.calls)
 	}
 	if grown.Size != 10737418240+48318382080 {
 		t.Fatalf("pool size after growth = %v", grown.Size)
+	}
+	if vg.Free != ThinPoolReserveBytes {
+		t.Fatalf("volume group free space after growth = %v, want the reserve %v", vg.Free, ThinPoolReserveBytes)
 	}
 }
 
@@ -937,5 +940,93 @@ func TestLVMDiskCreateTagsUntaggedVolumeGroup(t *testing.T) {
 	}
 	if diskInfo.Uuid != "VG-1" {
 		t.Fatalf("unexpected disk identity: %+v", diskInfo)
+	}
+}
+
+func TestLVMDiskCreateThinCreatesPool(t *testing.T) {
+	lvsVGPrefix := lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-")
+	poolReport := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-x","lv_name":%q,"lv_size":"48318382080","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"0.00"}]}]}`, ThinPoolName)
+	executor := &fakeExecutor{
+		outputs: map[string]string{
+			lvmPVListAllPrefix(): "",
+			lvmCommandPrefix("vgs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ";", "--select", "vg_name=longhorn-vg-"): lvmVGLine("longhorn-vg-x", "VG-1", VGTag, 0),
+			lvsVGPrefix: poolReport,
+		},
+		// The mode check runs before the pool exists; after lvcreate the
+		// pool is visible.
+		outputSequences: map[string][]string{
+			lvsVGPrefix: {`{"report":[{"lv":[]}]}`},
+		},
+	}
+	ops := testDisk(executor)
+
+	diskInfo, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb", ProvisioningMode: ProvisioningModeThin})
+	if err != nil {
+		t.Fatalf("DiskCreate failed: %v", err)
+	}
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvcreate", "-y", "--type", "thin-pool", "-n", ThinPoolName, "-L", "48318382080b", "--zero", "y", "longhorn-vg-")) {
+		t.Fatalf("registering a thin disk must create the thin pool: %v", executor.calls)
+	}
+	if diskInfo.Uuid != "VG-1" {
+		t.Fatalf("unexpected disk info: %+v", diskInfo)
+	}
+}
+
+func TestLVMDiskCreateThickRejectsVolumeGroupWithPool(t *testing.T) {
+	pool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"48318382080","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"0.00"}]}]}`, ThinPoolName)
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix():             lvmPVLine("/dev/sdb", "longhorn-vg-a"),
+		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 1),
+		lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-a"): pool,
+	}}
+	ops := testDisk(executor)
+
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb", ProvisioningMode: ProvisioningModeThick})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "thick disk") {
+		t.Fatalf("expected a thick registration of a thin volume group to be rejected, got %v", err)
+	}
+}
+
+func TestLVMDiskCreateThinRejectsVolumeGroupWithThickLVs(t *testing.T) {
+	thick := `{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":"vol-1-r-abc","lv_size":"1073741824","lv_active":"active","lv_path":"/dev/longhorn-vg-a/vol-1-r-abc","lv_tags":"","lv_attr":"-wi-a-----","pool_lv":"","data_percent":""}]}]}`
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix():             lvmPVLine("/dev/sdb", "longhorn-vg-a"),
+		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 1),
+		lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-a"): thick,
+	}}
+	ops := testDisk(executor)
+
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb", ProvisioningMode: ProvisioningModeThin})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "thin disk") {
+		t.Fatalf("expected a thin registration of a thick volume group to be rejected, got %v", err)
+	}
+}
+
+func TestLVMDiskCreateRejectsInvalidProvisioningMode(t *testing.T) {
+	ops := testDisk(&fakeExecutor{})
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb", ProvisioningMode: "sparse"})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected an invalid provisioning mode to be rejected, got %v", err)
+	}
+}
+
+func TestLVMDiskCreateRollbackKeepsListedDevices(t *testing.T) {
+	// /dev/sdb and /dev/sdc each already back a registered volume group, so
+	// the path mixes two disks and registration fails after both devices were
+	// (re-)added to the devices file. lvmdevices --adddev succeeds for a
+	// device that is already listed, so the rollback must not drop either
+	// entry: the volume groups they back are in use.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix(): lvmPVLine("/dev/sdb", "longhorn-vg-a") +
+			lvmPVLine("/dev/sdc", "longhorn-vg-b"),
+	}}
+	ops := testDisk(executor)
+
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb;/dev/sdc"})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected a path mixing two volume groups to be rejected, got %v", err)
+	}
+	if slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev")) {
+		t.Fatalf("the rollback must keep devices the devices file already held: %v", executor.calls)
 	}
 }

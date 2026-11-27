@@ -73,9 +73,9 @@ func (ops Instance) Create(req *rpc.InstanceCreateRequest) (*rpc.InstanceRespons
 		if spec == nil || spec.DiskName == "" || spec.DiskUuid == "" || spec.Size == 0 {
 			return nil, grpcstatus.Error(grpccodes.InvalidArgument, "disk name, disk UUID and size are required for local data engine replica creation")
 		}
-		mode := spec.ProvisioningMode
-		if mode == "" {
-			mode = ProvisioningModeThick
+		mode, err := normalizeProvisioningMode(spec.ProvisioningMode)
+		if err != nil {
+			return nil, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
 		}
 		return ops.replicaCreate(req.Spec.Name, spec.DiskUuid, int64(spec.Size), mode)
 	case InstanceTypeEngine:
@@ -89,11 +89,11 @@ func (ops Instance) Create(req *rpc.InstanceCreateRequest) (*rpc.InstanceRespons
 }
 
 func (ops Instance) replicaCreate(name, diskUUID string, size int64, mode string) (*rpc.InstanceResponse, error) {
+	if !isValidLVMName(name) {
+		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "invalid local replica name %q", name)
+	}
 	if name == ThinPoolName {
 		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "replica name %q is reserved for the local data engine thin pool", name)
-	}
-	if !IsProvisioningMode(mode) {
-		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "invalid local provisioning mode %q", mode)
 	}
 	vgName, err := VGNameForDiskUUID(ops.executor, diskUUID)
 	if err != nil {
@@ -105,44 +105,37 @@ func (ops Instance) replicaCreate(name, diskUUID string, size int64, mode string
 		return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 	}
 	if lv == nil {
+		// The disk's provisioning mode is settled at disk creation: a thin
+		// disk's volume group carries the managed thin pool, a thick disk's
+		// never does. The pool's presence must therefore agree with the
+		// replica's mode, or the replica was scheduled onto a disk of the
+		// other mode.
+		pool, err := GetLogicalVolume(ops.executor, vgName, ThinPoolName)
+		if err != nil {
+			return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
+		}
 		// With udev disabled by CommandArgs, lvcreate synchronously creates the
 		// device node and clears signatures before returning.
 		args := []string{"-y", "-n", name}
 		if IsThinProvisioningMode(mode) {
-			if _, err := GetOrCreateThinPool(ops.executor, vgName); err != nil {
-				return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
+			if pool == nil {
+				return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v has no thin pool; a thin replica needs a thin disk", vgName)
+			}
+			if err := validateThinPool(pool); err != nil {
+				return nil, grpcstatus.Error(grpccodes.FailedPrecondition, err.Error())
 			}
 			// LVM does not support --setautoactivation for thin volumes.
 			args = append(args, "-V", fmt.Sprintf("%vb", size), "-T", vgName+"/"+ThinPoolName)
 		} else {
+			if pool != nil {
+				return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v carries the thin pool %v; a thick replica needs a thick disk", vgName, ThinPoolName)
+			}
 			// Keep host boot-time autoactivation away from thick Longhorn LVs:
 			// detached replicas must not appear running after a node reboot.
-			args = append(args, "--setautoactivation", "n")
-			pool, err := GetLogicalVolume(ops.executor, vgName, ThinPoolName)
-			if err != nil {
-				return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
-			}
-			if pool != nil {
-				if err := RemoveThinPoolIfUnused(ops.executor, vgName); err != nil {
-					return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
-				}
-				pool, err = GetLogicalVolume(ops.executor, vgName, ThinPoolName)
-				if err != nil {
-					return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
-				}
-				if pool != nil {
-					return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "cannot create thick logical volume while thin pool %v/%v contains thin volumes", vgName, ThinPoolName)
-				}
-			}
-			args = append(args, "-L", fmt.Sprintf("%vb", size), vgName)
+			args = append(args, "--setautoactivation", "n", "-L", fmt.Sprintf("%vb", size), vgName)
 		}
 		if _, err := ops.executor.Execute(nil, "lvcreate",
 			CommandArgs(args...), lhtypes.ExecuteDefaultTimeout); err != nil {
-			if IsThinProvisioningMode(mode) {
-				if cleanupErr := RemoveThinPoolIfUnused(ops.executor, vgName); cleanupErr != nil {
-					return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to create logical volume %v/%v: %v; failed to remove the empty thin pool: %v", vgName, name, err, cleanupErr)
-				}
-			}
 			return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to create logical volume %v/%v: %v", vgName, name, err)
 		}
 	} else if lv.VGName != vgName {
@@ -151,9 +144,6 @@ func (ops Instance) replicaCreate(name, diskUUID string, size int64, mode string
 		if IsThinProvisioningMode(mode) {
 			if !lv.IsThinVolume() {
 				return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "logical volume %v/%v is thick, not %v", vgName, name, mode)
-			}
-			if _, err := GetOrCreateThinPool(ops.executor, vgName); err != nil {
-				return nil, grpcstatus.Error(grpccodes.FailedPrecondition, err.Error())
 			}
 		} else if lv.IsThinVolume() {
 			return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "logical volume %v/%v is thin, not %v", vgName, name, mode)
@@ -180,6 +170,12 @@ func (ops Instance) replicaCreate(name, diskUUID string, size int64, mode string
 }
 
 func (ops Instance) engineCreate(name, replicaName string) (*rpc.InstanceResponse, error) {
+	if !isValidLVMName(name) {
+		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "invalid local engine name %q", name)
+	}
+	if !isValidLVMName(replicaName) {
+		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "invalid local replica name %q", replicaName)
+	}
 	// The engine attachment must be globally unique: a stale record on another
 	// LV would make InstanceList report two engines under the same name,
 	// racing over the endpoint.
@@ -257,11 +253,6 @@ func (ops Instance) Delete(req *rpc.InstanceDeleteRequest) (*rpc.InstanceRespons
 			}
 			if err := ops.confirmLVAbsent(lv.VGName, lv.Name); err != nil {
 				return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
-			}
-			if lv.IsThinVolume() {
-				if err := RemoveThinPoolIfUnused(ops.executor, lv.VGName); err != nil {
-					return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
-				}
 			}
 		} else {
 			// Deactivate only; the data is preserved for the next attach.
@@ -425,7 +416,7 @@ func activateLogicalVolume(executor lhexec.ExecuteInterface, vgName, lvName stri
 	if _, err := executor.Execute(nil, "lvchange", CommandArgs("-ay", vgName+"/"+lvName), lhtypes.ExecuteDefaultTimeout); err != nil {
 		lv, inspectErr := GetLogicalVolume(executor, vgName, lvName)
 		if inspectErr != nil || lv == nil || !lv.Active {
-			return errors.Errorf("failed to activate logical volume %v/%v: %v", vgName, lvName, err)
+			return errors.Wrapf(err, "failed to activate logical volume %v/%v", vgName, lvName)
 		}
 	}
 	return nil
@@ -532,14 +523,14 @@ func (ops Instance) inspectDevice(path string) (bool, bool, error) {
 	if _, err := os.Lstat(inspectPath); os.IsNotExist(err) {
 		return false, false, nil
 	} else if err != nil {
-		return false, false, errors.Errorf("failed to inspect logical volume device path %v: %v", path, err)
+		return false, false, errors.Wrapf(err, "failed to inspect logical volume device path %v", path)
 	}
 	info, err := os.Stat(inspectPath)
 	if os.IsNotExist(err) {
 		return true, false, nil
 	}
 	if err != nil {
-		return true, false, errors.Errorf("failed to resolve logical volume device %v: %v", path, err)
+		return true, false, errors.Wrapf(err, "failed to resolve logical volume device %v", path)
 	}
 	blockDevice := info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice == 0
 	return true, blockDevice, nil
@@ -583,7 +574,7 @@ func (ops Instance) findEngineAttachment(engineName string) (*LogicalVolume, err
 func (ops Instance) markEngineAttached(lv *LogicalVolume, engineName string) error {
 	if _, err := ops.executor.Execute(nil, "lvchange",
 		CommandArgs("--addtag", lvmEngineTagPrefix+engineName, lv.VGName+"/"+lv.Name), lhtypes.ExecuteDefaultTimeout); err != nil {
-		return errors.Errorf("failed to tag logical volume %v/%v for engine %v: %v", lv.VGName, lv.Name, engineName, err)
+		return errors.Wrapf(err, "failed to tag logical volume %v/%v for engine %v", lv.VGName, lv.Name, engineName)
 	}
 	return nil
 }
@@ -592,7 +583,7 @@ func (ops Instance) markEngineAttached(lv *LogicalVolume, engineName string) err
 func (ops Instance) clearEngineAttachment(lv *LogicalVolume, engineName string) error {
 	if _, err := ops.executor.Execute(nil, "lvchange",
 		CommandArgs("--deltag", lvmEngineTagPrefix+engineName, lv.VGName+"/"+lv.Name), lhtypes.ExecuteDefaultTimeout); err != nil {
-		return errors.Errorf("failed to untag logical volume %v/%v for engine %v: %v", lv.VGName, lv.Name, engineName, err)
+		return errors.Wrapf(err, "failed to untag logical volume %v/%v for engine %v", lv.VGName, lv.Name, engineName)
 	}
 	return nil
 }
