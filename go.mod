@@ -6,7 +6,7 @@ require (
 	github.com/cockroachdb/errors v1.14.0
 	github.com/google/uuid v1.6.0
 	github.com/longhorn/go-common-libs v0.0.0-20261028232656-6805a1f65080
-	github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf
+	github.com/longhorn/types v0.0.0-20261127075756-0709e8b22887
 	github.com/sirupsen/logrus v1.10.2
 	golang.org/x/sys v0.49.0
 	google.golang.org/grpc v1.85.0

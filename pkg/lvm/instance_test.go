@@ -124,13 +124,12 @@ func TestLocalReplicaInstanceCreateThin(t *testing.T) {
 		"vgs": lvsEmptyReport,
 		lvmCommandPrefix("vgs", "--noheadings", "-o", "vg_uuid", "longhorn-disk-1"): "AbCdEf-1234\n",
 		lvmVGListPrefix("longhorn-disk-1"):                                          lvmVGLine("longhorn-disk-1", "AbCdEf-1234", VGTag, 0),
-		poolQueryPrefix:                                                             lvsEmptyReport,
-		lvsGetReplicaPrefix:                                                         lvsEmptyReport,
+		// The thin pool exists already: it is created with the thin disk,
+		// never while provisioning a replica.
+		poolQueryPrefix:     poolReport,
+		lvsGetReplicaPrefix: lvsEmptyReport,
 	}}
 	executor.onCall = func(command string) {
-		if strings.HasPrefix(command, lvmCommandPrefix("lvcreate", "-y", "--type", "thin-pool")) {
-			executor.outputs[poolQueryPrefix] = poolReport
-		}
 		if strings.Contains(command, " -V 1073741824b -T longhorn-disk-1/longhorn-thin-pool") {
 			executor.outputs[lvsGetReplicaPrefix] = thinReplicaReport
 		}
@@ -152,11 +151,8 @@ func TestLocalReplicaInstanceCreateThin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("thin InstanceCreate failed: %v; calls: %v", err, executor.calls)
 	}
-	if !executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "--type", "thin-pool", "-n", "longhorn-thin-pool")) {
-		t.Fatalf("thin pool was not created: %v", executor.calls)
-	}
-	if !executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "--type", "thin-pool", "-n", "longhorn-thin-pool", "-L", "48318382080b", "--zero", "y", "longhorn-disk-1")) {
-		t.Fatalf("thin pool was not created with zeroing enabled: %v", executor.calls)
+	if executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "--type", "thin-pool")) {
+		t.Fatalf("InstanceCreate must not create the thin pool; it is created with the disk: %v", executor.calls)
 	}
 	if !executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "-n", "vol-1-r-abc", "-V", "1073741824b", "-T", "longhorn-disk-1/longhorn-thin-pool")) {
 		t.Fatalf("thin LV was not created as expected: %v", executor.calls)
@@ -502,5 +498,58 @@ func TestActivateAttachedLogicalVolumes(t *testing.T) {
 	}
 	if !executor.calledWithPrefix(lvmCommandPrefix("lvs")) {
 		t.Fatalf("lvs did not use the Longhorn devices file: %v", executor.calls)
+	}
+}
+
+func TestLocalReplicaInstanceCreateThickRejectsThinDisk(t *testing.T) {
+	poolQueryPrefix := lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-disk-1 && lv_name=longhorn-thin-pool")
+	poolReport := `{"report":[{"lv":[{"vg_name":"longhorn-disk-1","lv_name":"longhorn-thin-pool","lv_size":"101005852672","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"0.00"}]}]}`
+	executor := &fakeInstanceExecutor{outputs: map[string]string{
+		"vgs":               "  AbCdEf-1234\n",
+		poolQueryPrefix:     poolReport,
+		lvsGetReplicaPrefix: lvsEmptyReport,
+	}}
+	ops := Instance{executor: executor}
+
+	_, err := ops.Create(&rpc.InstanceCreateRequest{Spec: &rpc.InstanceSpec{
+		Name: "vol-1-r-abc", Type: "replica", DataEngine: rpc.DataEngine_DATA_ENGINE_LOCAL,
+		LocalInstanceSpec: &rpc.LocalInstanceSpec{
+			Size: 1073741824, DiskName: "disk-1", DiskUuid: "AbCdEf-1234",
+			ProvisioningMode: ProvisioningModeThick,
+		},
+	}})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "thick replica needs a thick disk") {
+		t.Fatalf("expected a thick replica on a thin disk to be rejected, got %v", err)
+	}
+	if executor.calledWithPrefix("lvcreate") || executor.calledWithPrefix("lvremove") {
+		t.Fatalf("no LV may be created or removed on the mode mismatch: %v", executor.calls)
+	}
+}
+
+func TestLocalInstanceCreateRejectsInvalidNames(t *testing.T) {
+	ops := Instance{executor: &fakeInstanceExecutor{}}
+
+	_, err := ops.Create(&rpc.InstanceCreateRequest{Spec: &rpc.InstanceSpec{
+		Name: "vol-1-r/abc", Type: "replica", DataEngine: rpc.DataEngine_DATA_ENGINE_LOCAL,
+		LocalInstanceSpec: &rpc.LocalInstanceSpec{Size: 1073741824, DiskName: "disk-1", DiskUuid: "AbCdEf-1234"},
+	}})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("replica name error code = %v, want %v: %v", status.Code(err), codes.InvalidArgument, err)
+	}
+
+	_, err = ops.Create(&rpc.InstanceCreateRequest{Spec: &rpc.InstanceSpec{
+		Name: "-vol-1-e-0", Type: "engine", DataEngine: rpc.DataEngine_DATA_ENGINE_LOCAL,
+		LocalInstanceSpec: &rpc.LocalInstanceSpec{ReplicaName: "vol-1-r-abc"},
+	}})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("engine name error code = %v, want %v: %v", status.Code(err), codes.InvalidArgument, err)
+	}
+
+	_, err = ops.Create(&rpc.InstanceCreateRequest{Spec: &rpc.InstanceSpec{
+		Name: "vol-1-e-0", Type: "engine", DataEngine: rpc.DataEngine_DATA_ENGINE_LOCAL,
+		LocalInstanceSpec: &rpc.LocalInstanceSpec{ReplicaName: "vol 1 r abc"},
+	}})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("engine replica name error code = %v, want %v: %v", status.Code(err), codes.InvalidArgument, err)
 	}
 }

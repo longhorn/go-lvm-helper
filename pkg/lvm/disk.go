@@ -42,6 +42,14 @@ const (
 	ProvisioningModeThick = "thick"
 	ProvisioningModeThin  = "thin"
 
+	// ThinPoolReserveBytes is volume group capacity a thin disk keeps out of
+	// the pool's data LV. lvcreate carves the pool's metadata LV and the
+	// hidden pmspare LV out of it, and what remains stays free for growing
+	// the metadata as the pool fills and for lvconvert --repair, which
+	// rebuilds metadata into free extents. lvcreate's automatic metadata
+	// sizing stays under about 1 GiB even for multi-TiB pools, and pmspare
+	// mirrors the metadata LV, so 5 GiB leaves both room to more than
+	// double while the pool's data takes every other extent of the group.
 	ThinPoolReserveBytes int64 = 5 * 1024 * 1024 * 1024
 
 	lvmDiskStateReady = "ready"
@@ -55,6 +63,18 @@ const (
 	// a host-side LVM command racing Longhorn's silently loses updates.
 	lvmConfig = `devices { external_device_info_source = "none" } activation { udev_sync = 0 udev_rules = 0 } global { locking_dir = "/host/run/lock/lvm" }`
 )
+
+// normalizeProvisioningMode applies the API default: an unset mode means
+// thick. Any other unknown value is rejected.
+func normalizeProvisioningMode(mode string) (string, error) {
+	if mode == "" {
+		return ProvisioningModeThick, nil
+	}
+	if !IsProvisioningMode(mode) {
+		return "", errors.Errorf("invalid local provisioning mode %q", mode)
+	}
+	return mode, nil
+}
 
 func IsProvisioningMode(mode string) bool {
 	switch mode {
@@ -178,72 +198,72 @@ func getVGByUUID(executor lhexec.ExecuteInterface, vgUUID string) (*lvmVG, error
 	}
 }
 
-// GetOrCreateThinPool returns the managed thin pool, creating it from all but
-// the fixed VG reserve when necessary.
-func GetOrCreateThinPool(executor lhexec.ExecuteInterface, vgName string) (*LogicalVolume, error) {
-	pool, err := GetLogicalVolume(executor, vgName, ThinPoolName)
-	if err != nil {
-		return nil, err
-	}
+// ensureThinPool brings a thin disk's volume group to a healthy managed thin
+// pool: it grows a valid existing pool into new capacity, recreates an
+// invalid pool that holds no thin volume, and creates the pool when the group
+// has none. pool is the group's current pool, or nil, as the caller found it.
+func ensureThinPool(executor lhexec.ExecuteInterface, vg *lvmVG, pool *LogicalVolume) (*LogicalVolume, error) {
 	if pool != nil {
 		validationErr := validateThinPool(pool)
 		if validationErr == nil {
-			return pool, growThinPool(executor, pool)
+			return pool, growThinPool(executor, vg, pool)
 		}
-		if err := RemoveThinPoolIfUnused(executor, vgName); err != nil {
+		if err := removeThinPoolIfUnused(executor, vg.Name); err != nil {
 			return nil, errors.Wrapf(err, "%v; failed to remove the empty thin pool", validationErr)
 		}
-		pool, err = GetLogicalVolume(executor, vgName, ThinPoolName)
+		remaining, err := GetLogicalVolume(executor, vg.Name, ThinPoolName)
 		if err != nil {
 			return nil, err
 		}
-		if pool != nil {
-			return nil, validationErr
+		if remaining != nil {
+			// The pool holds thin volumes, so it cannot be recreated. Keep
+			// the disk and its volumes usable; creating new replicas on it
+			// fails with the same validation error until it is resolved.
+			logrus.WithError(validationErr).WithField("vgName", vg.Name).Warn("Keeping a thin pool that holds thin volumes but fails validation")
+			return remaining, nil
 		}
 	}
+	return createThinPool(executor, vg)
+}
 
-	vg, err := requireVG(executor, vgName)
-	if err != nil {
-		return nil, err
-	}
+func createThinPool(executor lhexec.ExecuteInterface, vg *lvmVG) (*LogicalVolume, error) {
 	poolDataSize := ((vg.Free - ThinPoolReserveBytes) / vg.ExtentSize) * vg.ExtentSize
 	if poolDataSize <= 0 {
-		return nil, errors.Errorf("volume group %v has %v bytes free, not enough to retain the %v-byte thin-pool reserve", vgName, vg.Free, ThinPoolReserveBytes)
+		return nil, errors.Errorf("volume group %v has %v bytes free, not enough to retain the %v-byte thin-pool reserve", vg.Name, vg.Free, ThinPoolReserveBytes)
 	}
 
 	if _, err := executor.Execute(nil, "lvcreate", CommandArgs(
 		"-y", "--type", "thin-pool", "-n", ThinPoolName,
-		"-L", fmt.Sprintf("%vb", poolDataSize), "--zero", "y", vgName), lhtypes.ExecuteDefaultTimeout); err != nil {
-		return nil, errors.Wrapf(err, "failed to create thin pool %v/%v", vgName, ThinPoolName)
+		"-L", fmt.Sprintf("%vb", poolDataSize), "--zero", "y", vg.Name), lhtypes.ExecuteDefaultTimeout); err != nil {
+		return nil, errors.Wrapf(err, "failed to create thin pool %v/%v", vg.Name, ThinPoolName)
 	}
 
-	pool, err = GetLogicalVolume(executor, vgName, ThinPoolName)
+	pool, err := GetLogicalVolume(executor, vg.Name, ThinPoolName)
 	if err != nil {
 		return nil, err
 	}
 	if pool == nil {
-		return nil, errors.Errorf("thin pool %v/%v is absent after creation", vgName, ThinPoolName)
+		return nil, errors.Errorf("thin pool %v/%v is absent after creation", vg.Name, ThinPoolName)
 	}
 	if err := validateThinPool(pool); err != nil {
 		return nil, err
 	}
 	logrus.WithFields(logrus.Fields{
 		"dataSize": pool.Size,
-		"vgName":   vgName,
+		"vgName":   vg.Name,
 	}).Info("Created local data engine thin pool")
 	return pool, nil
 }
 
-func RemoveThinPoolIfUnused(executor lhexec.ExecuteInterface, vgName string) error {
-	lvs, err := ListLogicalVolumes(executor)
+// removeThinPoolIfUnused removes a managed thin pool that holds no thin
+// volume, while ensureThinPool recreates an invalid pool.
+func removeThinPoolIfUnused(executor lhexec.ExecuteInterface, vgName string) error {
+	lvs, err := listVGLogicalVolumes(executor, vgName)
 	if err != nil {
 		return err
 	}
 	var pool *LogicalVolume
 	for i := range lvs {
-		if lvs[i].VGName != vgName {
-			continue
-		}
 		if lvs[i].IsThinVolume() {
 			return nil
 		}
@@ -431,6 +451,9 @@ func parseVolumeGroup(output string) (*lvmVG, error) {
 // getVG returns the volume group of that name, or nil when none is visible
 // through the devices file.
 func getVG(executor lhexec.ExecuteInterface, name string) (*lvmVG, error) {
+	if !isValidLVMName(name) {
+		return nil, errors.Errorf("invalid volume group name %q", name)
+	}
 	vgs, err := queryVGs(executor, "vg_name="+name)
 	if err != nil {
 		return nil, err
@@ -528,6 +551,10 @@ func (ops Disk) Create(req *rpc.DiskCreateRequest) (*rpc.Disk, error) {
 	if err != nil {
 		return nil, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
 	}
+	mode, err := normalizeProvisioningMode(req.ProvisioningMode)
+	if err != nil {
+		return nil, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
+	}
 
 	var vg *lvmVG
 	var existed bool
@@ -539,6 +566,10 @@ func (ops Disk) Create(req *rpc.DiskCreateRequest) (*rpc.Disk, error) {
 	if err != nil {
 		return nil, err
 	}
+	pool, err := ops.ensureProvisioningMode(vg, mode)
+	if err != nil {
+		return nil, err
+	}
 	if existed {
 		// A disk registered again after the node resource was lost still holds
 		// the volumes of attached engines; bring them back as a restart does.
@@ -547,18 +578,55 @@ func (ops Disk) Create(req *rpc.DiskCreateRequest) (*rpc.Disk, error) {
 		}
 	}
 
-	diskInfo, err := ops.getDiskInfo(vg, req.DiskName, req.DiskPath)
+	diskInfo, err := ops.getDiskInfo(vg, pool, req.DiskName, req.DiskPath)
 	if err == nil {
 		logrus.WithFields(logrus.Fields{
-			"adopted":  dp.vgName != "",
-			"diskName": req.DiskName,
-			"diskPath": req.DiskPath,
-			"existed":  existed,
-			"vgName":   vg.Name,
-			"vgUUID":   vg.UUID,
+			"adopted":          dp.vgName != "",
+			"diskName":         req.DiskName,
+			"diskPath":         req.DiskPath,
+			"existed":          existed,
+			"provisioningMode": mode,
+			"vgName":           vg.Name,
+			"vgUUID":           vg.UUID,
 		}).Info("Registered LVM disk")
 	}
 	return diskInfo, err
+}
+
+// ensureProvisioningMode settles a registered volume group into the disk's
+// immutable provisioning mode and returns its thin pool: a thin disk's volume
+// group carries the managed thin pool for the disk's whole life, a thick
+// disk's never does. A volume group whose contents contradict the requested
+// mode belonged to a disk of the other mode and is rejected rather than
+// converted.
+func (ops Disk) ensureProvisioningMode(vg *lvmVG, mode string) (*LogicalVolume, error) {
+	lvs, err := listVGLogicalVolumes(ops.executor, vg.Name)
+	if err != nil {
+		return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
+	}
+	var pool *LogicalVolume
+	hasOtherLVs := false
+	for i := range lvs {
+		if lvs[i].Name == ThinPoolName {
+			pool = &lvs[i]
+		} else {
+			hasOtherLVs = true
+		}
+	}
+	if !IsThinProvisioningMode(mode) {
+		if pool != nil {
+			return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v carries the managed thin pool %v; it cannot be registered as a thick disk", vg.Name, ThinPoolName)
+		}
+		return nil, nil
+	}
+	if pool == nil && hasOtherLVs {
+		return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v holds thick logical volumes; it cannot be registered as a thin disk", vg.Name)
+	}
+	pool, err = ensureThinPool(ops.executor, vg, pool)
+	if err != nil {
+		return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
+	}
+	return pool, nil
 }
 
 // createVolumeGroup turns empty block devices into one tagged volume group.
@@ -578,14 +646,20 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 		}
 		ops.forgetDevices(added)
 	}
-	for _, path := range paths {
-		newlyAdded, err := ops.addDevice(path)
-		if err != nil {
+	// lvmdevices --adddev also succeeds for a device that is already listed,
+	// so remember which devices the devices file held before this call: their
+	// entries may back a volume group in use and must survive a rollback.
+	listed, err := ops.queryPhysicalVolumes("")
+	if err != nil {
+		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to inspect the physical volumes of %v: %v", joinDevicePaths(devices), err)
+	}
+	for _, device := range devices {
+		if err := ops.addDevice(device.path); err != nil {
 			rollback()
 			return nil, false, grpcstatus.Error(grpccodes.Internal, err.Error())
 		}
-		if newlyAdded {
-			added = append(added, path)
+		if findPV(listed, device) == nil {
+			added = append(added, device.path)
 		}
 	}
 
@@ -769,7 +843,7 @@ func (ops Disk) Delete(req *rpc.DiskDeleteRequest) (*emptypb.Empty, error) {
 		return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v is not managed by Longhorn, refusing to remove it", vg.Name)
 	}
 
-	lvs, err := queryLogicalVolumes(ops.executor, "vg_name="+vg.Name)
+	lvs, err := listVGLogicalVolumes(ops.executor, vg.Name)
 	if err != nil {
 		return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 	}
@@ -873,7 +947,20 @@ func (ops Disk) Get(req *rpc.DiskGetRequest) (*rpc.Disk, error) {
 	if vg, err = ops.reimportMissingDevices(vg); err != nil {
 		return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 	}
-	return ops.getDiskInfo(vg, req.DiskName, req.DiskPath)
+	pool, err := GetLogicalVolume(ops.executor, vg.Name, ThinPoolName)
+	if err != nil {
+		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to inspect thin pool in volume group %v: %v", vg.Name, err)
+	}
+	// On a thin disk, capacity the administrator added to the volume group is
+	// taken into the pool on the refresh that notices it. The refresh still
+	// reports the disk when growing fails; the pool keeps its current size
+	// and the un-grown capacity stays unreported until a refresh grows it.
+	if pool != nil && pool.IsThinPool() {
+		if growErr := growThinPool(ops.executor, vg, pool); growErr != nil {
+			logrus.WithError(growErr).WithField("vgName", vg.Name).Warn("Failed to extend the thin pool into new volume group capacity")
+		}
+	}
+	return ops.getDiskInfo(vg, pool, req.DiskName, req.DiskPath)
 }
 
 // reimportMissingDevices refreshes the devices file of a managed volume group
@@ -975,7 +1062,7 @@ func (ops Disk) verifyDeviceEmpty(devPath string) error {
 
 	output, err := ops.executor.Execute(nil, "wipefs", []string{"--noheadings", "--parsable", devPath}, lhtypes.ExecuteDefaultTimeout)
 	if err != nil {
-		return errors.Errorf("failed to check signatures on device %v: %v", devPath, err)
+		return errors.Wrapf(err, "failed to check signatures on device %v", devPath)
 	}
 	if strings.TrimSpace(output) != "" {
 		return errors.Errorf("device %v has an existing filesystem or partition table", devPath)
@@ -1070,12 +1157,9 @@ func (ops Disk) listVGPhysicalVolumes(vgName string) ([]lvmPV, error) {
 
 // growThinPool extends the managed thin pool into the capacity of the volume
 // group beyond the fixed reserve, for instance after the administrator
-// extended an adopted volume group, and updates the pool's size.
-func growThinPool(executor lhexec.ExecuteInterface, pool *LogicalVolume) error {
-	vg, err := requireVG(executor, pool.VGName)
-	if err != nil {
-		return err
-	}
+// extended an adopted volume group, and updates the pool's and the group's
+// in-memory sizes to match.
+func growThinPool(executor lhexec.ExecuteInterface, vg *lvmVG, pool *LogicalVolume) error {
 	extendSize := vg.growableSize()
 	if extendSize <= 0 {
 		return nil
@@ -1084,7 +1168,13 @@ func growThinPool(executor lhexec.ExecuteInterface, pool *LogicalVolume) error {
 		"-y", "-L", fmt.Sprintf("+%vb", extendSize), pool.VGName+"/"+pool.Name), lhtypes.ExecuteDefaultTimeout); err != nil {
 		return errors.Wrapf(err, "failed to extend thin pool %v/%v by %v bytes", pool.VGName, pool.Name, extendSize)
 	}
+	// The allocated bytes are unchanged, so the usage percentage dilutes
+	// with the growth.
+	if pool.Size+extendSize > 0 {
+		pool.DataUsagePercentage = pool.DataUsagePercentage * float64(pool.Size) / float64(pool.Size+extendSize)
+	}
 	pool.Size += extendSize
+	vg.Free -= extendSize
 	logrus.WithFields(logrus.Fields{
 		"extendSize": extendSize,
 		"vgName":     pool.VGName,
@@ -1092,22 +1182,17 @@ func growThinPool(executor lhexec.ExecuteInterface, pool *LogicalVolume) error {
 	return nil
 }
 
-// getDiskInfo reports a volume group as a disk. Capacity the administrator
-// added to the group is reported as part of the thin pool; the pool itself
-// grows into it when the next thin volume is created.
-func (ops Disk) getDiskInfo(vg *lvmVG, diskName, diskPath string) (*rpc.Disk, error) {
-	pool, err := GetLogicalVolume(ops.executor, vg.Name, ThinPoolName)
-	if err != nil {
-		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to inspect thin pool in volume group %v: %v", vg.Name, err)
-	}
-
+// getDiskInfo reports a volume group as a disk, with pool the group's managed
+// thin pool or nil as the caller found it. A thin disk's capacity is its
+// pool's: capacity the administrator added to the group is reported once a
+// disk refresh has grown the pool into it.
+func (ops Disk) getDiskInfo(vg *lvmVG, pool *LogicalVolume, diskName, diskPath string) (*rpc.Disk, error) {
 	totalSize, freeSize := vg.Size, vg.Free
 	if pool != nil {
 		if !pool.IsThinPool() {
 			return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "logical volume %v/%v is not the expected thin pool", vg.Name, ThinPoolName)
 		}
-		growable := max(vg.growableSize(), 0)
-		totalSize = pool.Size + growable
+		totalSize = pool.Size
 		allocatedSize := int64(float64(pool.Size) * pool.DataUsagePercentage / 100)
 		freeSize = max(totalSize-allocatedSize, 0)
 		// TODO: Monitor thin-pool metadata usage and either stop scheduling near
@@ -1130,24 +1215,24 @@ func (ops Disk) getDiskInfo(vg *lvmVG, diskName, diskPath string) (*rpc.Disk, er
 }
 
 // addDevice adds a device to the devices file; a device already listed there
-// is left as it is.
-func (ops Disk) addDevice(devicePath string) (added bool, err error) {
+// is left as it is, which lvmdevices itself treats as success.
+func (ops Disk) addDevice(devicePath string) error {
 	if _, err := ops.executor.Execute(nil, "lvmdevices", CommandArgs("--adddev", devicePath), lhtypes.ExecuteDefaultTimeout); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "already") {
-			return false, nil
+			return nil
 		}
-		return false, errors.Errorf("failed to add device %v to LVM devices file %v: %v", devicePath, DevicesFileName, err)
+		return errors.Wrapf(err, "failed to add device %v to LVM devices file %v", devicePath, DevicesFileName)
 	}
 	logrus.WithFields(logrus.Fields{
 		"devicePath":  devicePath,
 		"devicesFile": DevicesFilePath,
 	}).Info("Added device to LVM devices file")
-	return true, nil
+	return nil
 }
 
 func (ops Disk) removeDevice(devicePath string) error {
 	if _, err := ops.executor.Execute(nil, "lvmdevices", CommandArgs("--deldev", devicePath), lhtypes.ExecuteDefaultTimeout); err != nil {
-		return errors.Errorf("failed to remove device %v from LVM devices file %v: %v", devicePath, DevicesFileName, err)
+		return errors.Wrapf(err, "failed to remove device %v from LVM devices file %v", devicePath, DevicesFileName)
 	}
 	logrus.WithFields(logrus.Fields{
 		"devicePath":  devicePath,

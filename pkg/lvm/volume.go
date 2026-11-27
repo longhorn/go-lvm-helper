@@ -184,7 +184,7 @@ func parsePercentage(value string) (float64, error) {
 // parseLVMTags splits the comma-separated tag list of an LVM report field.
 func parseLVMTags(field string) []string {
 	var tags []string
-	for _, tag := range strings.Split(field, ",") {
+	for tag := range strings.SplitSeq(field, ",") {
 		if tag = strings.TrimSpace(tag); tag != "" {
 			tags = append(tags, tag)
 		}
