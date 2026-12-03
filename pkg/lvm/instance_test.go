@@ -1,6 +1,7 @@
 package lvm
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -359,10 +360,83 @@ func TestLocalInstanceDelete(t *testing.T) {
 		t.Fatalf("expected deltag without removal: %v", executor.calls)
 	}
 
-	// Missing instance: idempotent success.
+	// Missing instance: idempotent success, answered with the requested type.
 	ops = Instance{executor: &fakeInstanceExecutor{outputs: map[string]string{}}}
-	if _, err := ops.Delete(&rpc.InstanceDeleteRequest{Name: "gone", CleanupRequired: true}); err != nil {
-		t.Fatalf("InstanceDelete of missing instance failed: %v", err)
+	resp, err := ops.Delete(&rpc.InstanceDeleteRequest{Name: "gone", CleanupRequired: true})
+	if err != nil || resp.Spec.Type != InstanceTypeReplica {
+		t.Fatalf("InstanceDelete of missing replica = %+v, %v", resp, err)
+	}
+	resp, err = ops.Delete(&rpc.InstanceDeleteRequest{Name: "gone", Type: InstanceTypeEngine})
+	if err != nil || resp.Spec.Type != InstanceTypeEngine {
+		t.Fatalf("InstanceDelete of missing engine = %+v, %v", resp, err)
+	}
+}
+
+func TestLocalInstanceDeleteRefusesDetachWithEngineAttached(t *testing.T) {
+	// Detach stops the engine first; deactivating a replica that still
+	// carries an engine attachment is an out-of-order caller.
+	executor := &fakeInstanceExecutor{outputs: map[string]string{"lvs": lvsTaggedReplica}}
+	ops := Instance{executor: executor}
+
+	_, err := ops.Delete(&rpc.InstanceDeleteRequest{Name: "vol-1-r-abc"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "vol-1-e-0") {
+		t.Fatalf("delete error = %v, want FailedPrecondition naming the attached engine", err)
+	}
+	if executor.calledWithPrefix("lvchange") || executor.calledWithPrefix("lvremove") {
+		t.Fatalf("the replica must stay untouched while an engine is attached: %v", executor.calls)
+	}
+}
+
+func TestLocalInstanceCreateRejectsInvalidSpecs(t *testing.T) {
+	ops := Instance{executor: &fakeInstanceExecutor{}}
+
+	if _, err := ops.Create(&rpc.InstanceCreateRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("nil spec error code = %v, want %v: %v", status.Code(err), codes.InvalidArgument, err)
+	}
+
+	_, err := ops.Create(&rpc.InstanceCreateRequest{Spec: &rpc.InstanceSpec{
+		Name: "vol-1-r-abc", Type: "replica", DataEngine: rpc.DataEngine_DATA_ENGINE_LOCAL,
+		LocalInstanceSpec: &rpc.LocalInstanceSpec{Size: math.MaxUint64, DiskName: "disk-1", DiskUuid: "AbCdEf-1234"},
+	}})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("oversized replica error code = %v, want %v: %v", status.Code(err), codes.InvalidArgument, err)
+	}
+}
+
+func TestLocalReplicaInstanceExpandIdempotentRetry(t *testing.T) {
+	// The LV was created one extent larger than the spec because lvcreate
+	// rounds up. Retrying a Replace with the original spec size must succeed
+	// as a no-op instead of being rejected as a shrink.
+	executor := &fakeInstanceExecutor{outputs: map[string]string{
+		"vgs":               "AbCdEf-1234\n",
+		"lvs":               lvsActiveReplica,
+		lvsGetReplicaPrefix: lvsActiveReplica,
+	}}
+	ops := Instance{
+		executor: executor,
+		deviceStatus: func(string) (bool, bool, error) {
+			return true, true, nil
+		},
+	}
+
+	resp, err := ops.Replace(&rpc.InstanceReplaceRequest{Spec: &rpc.InstanceSpec{
+		Name: "vol-1-r-abc",
+		Type: "replica",
+		LocalInstanceSpec: &rpc.LocalInstanceSpec{
+			// One MiB under the LV's 1 GiB: rounds up to the LV's size.
+			Size:     1072693248,
+			DiskName: "disk-1",
+			DiskUuid: "AbCdEf-1234",
+		},
+	}})
+	if err != nil {
+		t.Fatalf("InstanceReplace failed: %v", err)
+	}
+	if resp.Status.State != "running" {
+		t.Fatalf("unexpected state %v", resp.Status.State)
+	}
+	if executor.calledWithPrefix("lvextend") {
+		t.Fatalf("no expansion may run when the rounded target equals the LV size: %v", executor.calls)
 	}
 }
 
