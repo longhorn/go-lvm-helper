@@ -887,11 +887,14 @@ func (ops Disk) Delete(req *rpc.DiskDeleteRequest) (*emptypb.Empty, error) {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to remove volume group %v: %v", vg.Name, err)
 	}
 	for _, pv := range pvs {
-		if pv.Major < 0 {
+		if pv.Major <= 0 {
 			// The physical volume's device is missing and vgremove -y
 			// skipped it: there is nothing to pvremove, and the devices-file
 			// entry can only go by PVID, or a returning device would show up
-			// as a fragment of the deleted volume group.
+			// as a fragment of the deleted volume group. pvs reports such a
+			// PV as "[unknown]" with device numbers 0;0 (blank on other
+			// versions, parsed as -1); a present device never has block
+			// major 0.
 			if err := ops.removeDeviceByPVID(pv.UUID); err != nil {
 				return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 			}
@@ -1129,8 +1132,10 @@ func (ops Disk) verifyDeviceEmpty(devPath string) error {
 type lvmPV struct {
 	Path   string
 	VGName string
-	// Major and Minor are the device numbers LVM reports for the PV; -1 when
-	// the PV's device is missing.
+	// Major and Minor are the device numbers LVM reports for the PV. For a
+	// missing device LVM reports no usable numbers: 0;0 on lvm2 2.03.16,
+	// blank on other versions (parsed as -1). Block major 0 is never a real
+	// device, so Major <= 0 means the device is missing.
 	Major int64
 	Minor int64
 	UUID  string
