@@ -216,14 +216,13 @@ func TestParseDiskPath(t *testing.T) {
 	for _, tc := range []struct {
 		path    string
 		devices []string
-		vgName  string
 		wantErr bool
 	}{
 		{path: "/dev/sdb", devices: []string{"/dev/sdb"}},
 		{path: "/dev/sdb;/dev/sdc", devices: []string{"/dev/sdb", "/dev/sdc"}},
 		{path: " /dev/sdb ; /dev/disk/by-path/pci-0000:05:00.0 ;", devices: []string{"/dev/sdb", "/dev/disk/by-path/pci-0000:05:00.0"}},
-		{path: "data-vg", vgName: "data-vg"},
-		{path: "/dev/data-vg", vgName: "data-vg"},
+		{path: "data-vg", wantErr: true},
+		{path: "/dev/data-vg", wantErr: true},
 		{path: "", wantErr: true},
 		{path: ";", wantErr: true},
 		{path: "/dev/sdb;data-vg", wantErr: true},
@@ -243,8 +242,8 @@ func TestParseDiskPath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseDiskPath(%q) failed: %v", tc.path, err)
 		}
-		if strings.Join(dp.devicePaths(), ";") != strings.Join(tc.devices, ";") || dp.vgName != tc.vgName {
-			t.Fatalf("parseDiskPath(%q) = devices %v vg %q, want devices %v vg %q", tc.path, dp.devicePaths(), dp.vgName, tc.devices, tc.vgName)
+		if strings.Join(dp.devicePaths(), ";") != strings.Join(tc.devices, ";") {
+			t.Fatalf("parseDiskPath(%q) = devices %v, want %v", tc.path, dp.devicePaths(), tc.devices)
 		}
 	}
 }
@@ -268,72 +267,6 @@ func TestLVMDiskGet(t *testing.T) {
 	}
 	if diskInfo.State != lvmDiskStateReady || diskInfo.Type != rpc.DiskType_lvm.String() {
 		t.Fatalf("unexpected disk state or type: %+v", diskInfo)
-	}
-}
-
-func TestLVMDiskGetByVolumeGroupName(t *testing.T) {
-	executor := &fakeExecutor{outputs: map[string]string{
-		lvmVGListPrefix("data-vg"): lvmVGLine("data-vg", "VG-9", VGTag, 2),
-	}}
-	ops := testDisk(executor)
-
-	diskInfo, err := ops.Get(&rpc.DiskGetRequest{DiskName: "disk-1", DiskPath: "/dev/data-vg"})
-	if err != nil {
-		t.Fatalf("DiskGet failed: %v", err)
-	}
-	if diskInfo.Uuid != "VG-9" || diskInfo.Path != "/dev/data-vg" {
-		t.Fatalf("unexpected disk info: %+v", diskInfo)
-	}
-	if slicesContainPrefix(executor.calls, "pvs") {
-		t.Fatalf("a volume group name needs no physical volume lookup: %v", executor.calls)
-	}
-	if slicesContainPrefix(executor.calls, "vgimportdevices") {
-		t.Fatalf("a volume group without missing physical volumes needs no device re-import: %v", executor.calls)
-	}
-}
-
-func TestLVMDiskGetReimportsMissingDevices(t *testing.T) {
-	// An administrator grew the volume group on the host with vgextend, whose
-	// run did not use Longhorn's devices file, so the group's metadata names
-	// a physical volume the devices file does not hold and every
-	// metadata-changing command fails. The refresh imports the group's
-	// devices again and reports it healthy.
-	executor := &fakeExecutor{
-		outputSequences: map[string][]string{
-			lvmVGListPrefix("data-vg"): {
-				lvmVGLineMissingPVs("data-vg", "VG-9", VGTag, 2, 1),
-				lvmVGLine("data-vg", "VG-9", VGTag, 2),
-			},
-		},
-	}
-	ops := testDisk(executor)
-
-	diskInfo, err := ops.Get(&rpc.DiskGetRequest{DiskName: "disk-1", DiskPath: "data-vg"})
-	if err != nil {
-		t.Fatalf("DiskGet failed: %v", err)
-	}
-	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("vgimportdevices", "data-vg")) {
-		t.Fatalf("missing physical volumes must re-import the volume group's devices: %v", executor.calls)
-	}
-	if diskInfo.Uuid != "VG-9" {
-		t.Fatalf("unexpected disk info: %+v", diskInfo)
-	}
-}
-
-func TestLVMDiskGetReportsFailedReimport(t *testing.T) {
-	executor := &fakeExecutor{
-		outputs: map[string]string{
-			lvmVGListPrefix("data-vg"): lvmVGLineMissingPVs("data-vg", "VG-9", VGTag, 2, 1),
-		},
-		errs: map[string]error{
-			"vgimportdevices": fmt.Errorf("device not found"),
-		},
-	}
-	ops := testDisk(executor)
-
-	_, err := ops.Get(&rpc.DiskGetRequest{DiskName: "disk-1", DiskPath: "data-vg"})
-	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "re-importing its devices failed") {
-		t.Fatalf("DiskGet error = %v, want an internal error naming the failed re-import", err)
 	}
 }
 
@@ -532,87 +465,13 @@ func TestLVMDiskCreateReusesOrphanPV(t *testing.T) {
 	}
 }
 
-func TestLVMDiskCreateAdoptsEmptyVolumeGroup(t *testing.T) {
-	executor := &fakeExecutor{
-		outputSequences: map[string][]string{
-			lvmVGListPrefix("data-vg"): {
-				"", // not visible until its devices are imported
-				lvmVGLine("data-vg", "VG-9", "", 0),
-				lvmVGLine("data-vg", "VG-9", VGTag, 0),
-			},
-		},
-	}
-	ops := testDisk(executor)
-
-	diskInfo, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "data-vg"})
-	if err != nil {
-		t.Fatalf("DiskCreate failed: %v", err)
-	}
-	if diskInfo.Uuid != "VG-9" || diskInfo.Path != "data-vg" {
-		t.Fatalf("unexpected disk info: %+v", diskInfo)
-	}
-	for _, expected := range []string{
-		lvmCommandPrefix("vgimportdevices", "data-vg"),
-		lvmCommandPrefix("vgchange", "--addtag", VGTag, "--setautoactivation", "n", "data-vg"),
-	} {
-		if !slicesContainPrefix(executor.calls, expected) {
-			t.Fatalf("expected %q, calls: %v", expected, executor.calls)
-		}
-	}
-	for _, forbidden := range []string{"pvcreate", "vgcreate", "wipefs", "lvmdevices"} {
-		if slicesContainPrefix(executor.calls, forbidden) {
-			t.Fatalf("%v must not run when adopting a volume group: %v", forbidden, executor.calls)
-		}
-	}
-}
-
-func TestLVMDiskCreateAdoptsManagedVolumeGroupAgain(t *testing.T) {
-	executor := &fakeExecutor{outputs: map[string]string{
-		lvmVGListPrefix("data-vg"): lvmVGLine("data-vg", "VG-9", VGTag, 1),
-	}}
-	ops := testDisk(executor)
-
-	if _, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/data-vg"}); err != nil {
-		t.Fatalf("DiskCreate failed: %v", err)
-	}
-	for _, forbidden := range []string{"vgimportdevices", "vgchange"} {
-		if slicesContainPrefix(executor.calls, forbidden) {
-			t.Fatalf("%v must not run for a volume group Longhorn already manages: %v", forbidden, executor.calls)
-		}
-	}
-}
-
-func TestLVMDiskCreateRejectsVolumeGroupWithLVs(t *testing.T) {
-	executor := &fakeExecutor{
-		outputs: map[string]string{
-			lvmLVListPrefix("data-vg"): lvmLVReport("data-vg", "home"),
-			lvmPVListPrefix("data-vg"): lvmPVLine("/dev/sdc", "data-vg"),
-		},
-		outputSequences: map[string][]string{
-			lvmVGListPrefix("data-vg"): {"", lvmVGLine("data-vg", "VG-9", "", 1)},
-		},
-	}
+func TestLVMDiskCreateRejectsUnknownPath(t *testing.T) {
+	// A disk path lists block devices only; a volume group name is not a
+	// valid disk path.
+	executor := &fakeExecutor{}
 	ops := testDisk(executor)
 
 	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "data-vg"})
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "home") {
-		t.Fatalf("DiskCreate error = %v, want FailedPrecondition naming the logical volume", err)
-	}
-	if slicesContainPrefix(executor.calls, "vgchange") {
-		t.Fatalf("a volume group with logical volumes must not be tagged: %v", executor.calls)
-	}
-	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdc")) {
-		t.Fatalf("the imported devices must leave the devices file again: %v", executor.calls)
-	}
-}
-
-func TestLVMDiskCreateRejectsUnknownPath(t *testing.T) {
-	executor := &fakeExecutor{errs: map[string]error{
-		lvmCommandPrefix("vgimportdevices", "no-such-vg"): fmt.Errorf("Volume group \"no-such-vg\" not found"),
-	}}
-	ops := testDisk(executor)
-
-	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "no-such-vg"})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("DiskCreate error code = %v, want %v: %v", status.Code(err), codes.InvalidArgument, err)
 	}
@@ -620,6 +479,9 @@ func TestLVMDiskCreateRejectsUnknownPath(t *testing.T) {
 	_, err = ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb;data-vg"})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("DiskCreate error code = %v, want %v for a mixed path: %v", status.Code(err), codes.InvalidArgument, err)
+	}
+	if len(executor.calls) != 0 {
+		t.Fatalf("no LVM command may run for an invalid disk path: %v", executor.calls)
 	}
 }
 
@@ -644,28 +506,6 @@ func TestLVMDiskDelete(t *testing.T) {
 		lvmCommandPrefix("pvremove", "-y", "/dev/sdb"),
 		lvmCommandPrefix("pvremove", "-y", "/dev/sdc"),
 		lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdb"),
-		lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdc"),
-	} {
-		if !slicesContainPrefix(executor.calls, expected) {
-			t.Fatalf("expected %q, calls: %v", expected, executor.calls)
-		}
-	}
-}
-
-func TestLVMDiskDeleteAdoptedVolumeGroup(t *testing.T) {
-	executor := &fakeExecutor{outputs: map[string]string{
-		lvmVGByUUIDPrefix("VG-9"):  lvmVGLine("data-vg", "VG-9", VGTag, 0),
-		lvmPVListPrefix("data-vg"): lvmPVLine("/dev/sdc", "data-vg"),
-		lvmVGListPrefix("data-vg"): lvmVGLine("data-vg", "VG-9", VGTag, 0),
-	}}
-	ops := testDisk(executor)
-
-	if _, err := ops.Delete(&rpc.DiskDeleteRequest{DiskName: "disk-1", DiskUuid: "VG-9", DiskPath: "data-vg"}); err != nil {
-		t.Fatalf("DiskDelete failed: %v", err)
-	}
-	for _, expected := range []string{
-		lvmCommandPrefix("vgremove", "-y", "data-vg"),
-		lvmCommandPrefix("pvremove", "-y", "/dev/sdc"),
 		lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdc"),
 	} {
 		if !slicesContainPrefix(executor.calls, expected) {
@@ -744,7 +584,8 @@ func TestLVMDiskDeleteWithoutVolumeGroupForgetsDevices(t *testing.T) {
 
 func TestLVMDiskGetRejectsPartialDiskPath(t *testing.T) {
 	// /dev/sdb is one of the two devices of longhorn-vg-a. A subset path must
-	// not resolve to the volume group, or Get would report another disk.
+	// not resolve to the volume group, or Get would report another disk; the
+	// same check catches a volume group that was modified on the host.
 	executor := &fakeExecutor{outputs: map[string]string{
 		lvmPVListAllPrefix(): lvmPVLine("/dev/sdb", "longhorn-vg-a") +
 			lvmPVLine("/dev/sdc", "longhorn-vg-a"),
@@ -753,8 +594,8 @@ func TestLVMDiskGetRejectsPartialDiskPath(t *testing.T) {
 	ops := testDisk(executor)
 
 	_, err := ops.Get(&rpc.DiskGetRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("DiskGet error code = %v, want %v: %v", status.Code(err), codes.NotFound, err)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("DiskGet error code = %v, want %v: %v", status.Code(err), codes.FailedPrecondition, err)
 	}
 }
 
@@ -814,9 +655,9 @@ func TestLVMDiskDeleteCleansVanishedDevices(t *testing.T) {
 }
 
 func TestLVMDiskDeleteVanishedSingleDevice(t *testing.T) {
-	// A vanished /dev/sdX parses like a volume group name, but no such group
-	// exists: it must be treated as a device path so its devices-file entry
-	// still leaves, not as a group with nothing to clean up.
+	// A vanished /dev/sdX fails the strict parse, which requires a block
+	// device: deletion keeps it as a device path so its devices-file entry
+	// still leaves the devices file.
 	executor := &fakeExecutor{outputs: map[string]string{lvmPVListAllPrefix(): ""}}
 	ops := testDisk(executor)
 
@@ -1061,51 +902,6 @@ func TestLVMDiskDeleteRemovesEmptyThinPool(t *testing.T) {
 	}
 }
 
-func TestLVMDiskGetGrowsThinPool(t *testing.T) {
-	// A 10 GiB pool, half used, in a 100 GiB group with 50 GiB free: the
-	// refresh extends the pool by 45 GiB, keeping the 5 GiB reserve, so new
-	// capacity the administrator added is usable without further action.
-	pool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"10737418240","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"50.00"}]}]}`, ThinPoolName)
-	executor := &fakeExecutor{outputs: map[string]string{
-		lvmPVListAllPrefix():             lvmPVLine("/dev/sdb", "longhorn-vg-a"),
-		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 1),
-		lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-a && lv_name="+ThinPoolName, "-o", lvmLogicalVolumeFields): pool,
-	}}
-	ops := testDisk(executor)
-
-	diskInfo, err := ops.Get(&rpc.DiskGetRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
-	if err != nil {
-		t.Fatalf("DiskGet failed: %v", err)
-	}
-	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvextend", "-y", "-L", "+48318382080b", "longhorn-vg-a/"+ThinPoolName)) {
-		t.Fatalf("DiskGet did not extend the thin pool into the free capacity: %v", executor.calls)
-	}
-	if diskInfo.TotalSize != 59055800320 || diskInfo.FreeSize != 59055800320-5368709120 {
-		t.Fatalf("unexpected capacity with growable volume group space: %+v", diskInfo)
-	}
-}
-
-func TestEnsureThinPoolGrowsIntoFreeCapacity(t *testing.T) {
-	executor := &fakeExecutor{}
-	// The 100 GiB volume group of lvmVGLine, with half of it free.
-	vg := &lvmVG{Name: "longhorn-vg-a", UUID: "VG-1", Size: 107374182400, Free: 53687091200, ExtentSize: 4194304}
-	pool := &LogicalVolume{VGName: "longhorn-vg-a", Name: ThinPoolName, Size: 10737418240, Active: true, Attr: "twi-a-tz--"}
-
-	grown, err := ensureThinPool(executor, vg, pool)
-	if err != nil {
-		t.Fatalf("ensureThinPool failed: %v", err)
-	}
-	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvextend", "-y", "-L", "+48318382080b", "longhorn-vg-a/"+ThinPoolName)) {
-		t.Fatalf("the pool was not extended into the free capacity: %v", executor.calls)
-	}
-	if grown.Size != 10737418240+48318382080 {
-		t.Fatalf("pool size after growth = %v", grown.Size)
-	}
-	if vg.Free != ThinPoolReserveBytes {
-		t.Fatalf("volume group free space after growth = %v, want the reserve %v", vg.Free, ThinPoolReserveBytes)
-	}
-}
-
 func TestLVMDiskGetActivatesInactiveThinPool(t *testing.T) {
 	// After a node reboot the pool is inactive (autoactivation is off for the
 	// whole volume group) and lvs reports no usage for it. The refresh must
@@ -1116,10 +912,8 @@ func TestLVMDiskGetActivatesInactiveThinPool(t *testing.T) {
 	activePool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"10737418240","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"50.00"}]}]}`, ThinPoolName)
 	executor := &fakeExecutor{
 		outputs: map[string]string{
-			lvmPVListAllPrefix(): lvmPVLine("/dev/sdb", "longhorn-vg-a"),
-			// Free space below the thin-pool reserve, so the refresh does not
-			// also grow the pool.
-			lvmVGListPrefix("longhorn-vg-a"): "  longhorn-vg-a;VG-1;" + VGTag + ";1;107374182400;4294967296;4194304;0\n",
+			lvmPVListAllPrefix():             lvmPVLine("/dev/sdb", "longhorn-vg-a"),
+			lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 1),
 			poolQuery:                        activePool,
 		},
 		outputSequences: map[string][]string{poolQuery: {inactivePool}},

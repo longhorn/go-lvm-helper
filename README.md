@@ -10,8 +10,8 @@ file so Longhorn-managed devices stay isolated from the host's.
 
 - `pkg/lvm` — the local data engine operations consumed by
   [longhorn-instance-manager](https://github.com/longhorn/longhorn-instance-manager):
-  - disk: create, adopt, refresh, grow and delete volume groups; a thin disk
-    carries the `longhorn-thin-pool` thin pool for its whole life;
+  - disk: create, refresh and delete volume groups; a thin disk carries the
+    `longhorn-thin-pool` thin pool for its whole life;
   - instance: replica instances as thick or thin LVs, matching the disk's
     provisioning mode, engine instances as LVM tags;
   - metrics: device I/O counters sampled from `/sys/dev/block/<major>:<minor>/stat`;
