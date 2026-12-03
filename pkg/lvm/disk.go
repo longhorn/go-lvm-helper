@@ -835,9 +835,25 @@ func (ops Disk) Delete(req *rpc.DiskDeleteRequest) (*emptypb.Empty, error) {
 		return nil, err
 	}
 	if vg == nil {
-		// Nothing of the disk exists in LVM. Drop whatever the devices file
-		// still lists for it, so a later registration starts clean.
+		// The volume group is gone, but a deletion that failed between
+		// vgremove and its per-PV cleanup may have left physical volume
+		// labels with no group on the devices. The retry strips those
+		// orphans off before their entries leave the devices file, so the
+		// disk ends with no PV signatures either way.
 		if dp != nil {
+			pvs, err := ops.queryPhysicalVolumes("")
+			if err != nil {
+				return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
+			}
+			for _, device := range dp.devices {
+				pv := findPV(pvs, device)
+				if pv == nil || pv.VGName != "" {
+					continue
+				}
+				if _, err := ops.executor.Execute(nil, "pvremove", CommandArgs("-y", pv.Path), lhtypes.ExecuteDefaultTimeout); err != nil {
+					return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to remove orphan physical volume %v: %v", pv.Path, err)
+				}
+			}
 			ops.forgetDevices(dp.devicePaths())
 		}
 		logrus.WithFields(logrus.Fields{
