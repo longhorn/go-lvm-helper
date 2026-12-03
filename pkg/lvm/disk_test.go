@@ -797,10 +797,9 @@ func TestLookupDeviceNumbers(t *testing.T) {
 	if _, _, found, err := lookupDeviceNumbers(filepath.Join(t.TempDir(), "missing")); err != nil || found {
 		t.Fatalf("missing path: found=%v err=%v, want not found without error", found, err)
 	}
-	// Whatever is not a block device resolves as a volume group name.
-	// /dev/<vg> is a directory while the volume group has an active LV, so
-	// a disk registered as /dev/<vg> must survive its first replica
-	// activating.
+	// A directory must come back as not found rather than as an error: an
+	// active volume group's /dev/<vg> is a directory of LV links, which
+	// parseDiskPath reports as not being a block device.
 	if _, _, found, err := lookupDeviceNumbers(t.TempDir()); err != nil || found {
 		t.Fatalf("directory: found=%v err=%v, want not found without error", found, err)
 	}

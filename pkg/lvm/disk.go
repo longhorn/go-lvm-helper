@@ -119,9 +119,10 @@ func NewDisk() Disk {
 // deviceNumbersFunc reports the major and minor numbers of the block device a
 // path names, following symlinks. found is false whenever the path does not
 // name a block device: nothing there, or a directory or other non-device file
-// (an active volume group's /dev/<vg> is a directory of LV links). The
-// element is then resolved as a volume group name, and the operations reject
-// names no volume group answers to.
+// (an active volume group's /dev/<vg> is a directory of LV links).
+// parseDiskPath rejects such an element, while parseDiskPathForDeletion
+// keeps it as a vanished device whose entry can still leave the devices
+// file.
 type deviceNumbersFunc func(devPath string) (major, minor int64, found bool, err error)
 
 func lookupDeviceNumbers(devPath string) (int64, int64, bool, error) {
