@@ -670,14 +670,16 @@ func TestLVMDiskDeleteVanishedSingleDevice(t *testing.T) {
 }
 
 func TestLVMDiskDeleteSkipsMissingPhysicalVolume(t *testing.T) {
-	// vgremove -y succeeds although one physical volume's device is missing.
-	// The missing volume cannot be pvremoved, and its devices-file entry can
-	// only go by PVID.
+	// vgremove -y succeeds although one physical volume's device is missing
+	// (vgremove handles missing PVs and -y skips the removal check). The
+	// missing volume cannot be pvremoved, and its devices-file entry can
+	// only go by PVID. pvs reports the missing PV with device numbers 0;0,
+	// as observed on lvm2 2.03.16.
 	executor := &fakeExecutor{outputs: map[string]string{
 		lvmVGByUUIDPrefix("VG-1"):        lvmVGLineMissingPVs("longhorn-vg-a", "VG-1", VGTag, 0, 1),
 		lvmVGListPrefix("longhorn-vg-a"): lvmVGLineMissingPVs("longhorn-vg-a", "VG-1", VGTag, 0, 1),
 		lvmPVListPrefix("longhorn-vg-a"): lvmPVLine("/dev/sdb", "longhorn-vg-a") +
-			"  [unknown];longhorn-vg-a;-1;-1;Mi55in-gPVu-id00\n",
+			"  [unknown];longhorn-vg-a;0;0;Mi55in-gPVu-id00\n",
 	}}
 	ops := testDisk(executor)
 
