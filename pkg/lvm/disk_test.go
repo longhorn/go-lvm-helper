@@ -701,6 +701,36 @@ func TestLVMDiskDeleteSkipsMissingPhysicalVolume(t *testing.T) {
 	}
 }
 
+func TestLVMDiskDeleteRetryRemovesOrphanPhysicalVolumes(t *testing.T) {
+	// An earlier deletion removed the volume group but failed in the loop
+	// after vgremove, leaving physical volume labels with no group on the
+	// devices. The retry resolves no volume group and must still strip the
+	// labels off the path's devices before dropping their devices-file
+	// entries.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmVGByUUIDPrefix("VG-1"): "",
+		lvmPVListAllPrefix():      lvmPVLine("/dev/sdb", "") + lvmPVLine("/dev/sdc", ""),
+	}}
+	ops := testDisk(executor)
+
+	if _, err := ops.Delete(&rpc.DiskDeleteRequest{DiskName: "disk-1", DiskPath: "/dev/sdb;/dev/sdc", DiskUuid: "VG-1"}); err != nil {
+		t.Fatalf("DiskDelete failed: %v", err)
+	}
+	for _, expected := range []string{
+		lvmCommandPrefix("pvremove", "-y", "/dev/sdb"),
+		lvmCommandPrefix("pvremove", "-y", "/dev/sdc"),
+		lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdb"),
+		lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdc"),
+	} {
+		if !slicesContainPrefix(executor.calls, expected) {
+			t.Fatalf("expected %q, calls: %v", expected, executor.calls)
+		}
+	}
+	if slicesContainPrefix(executor.calls, "vgremove") {
+		t.Fatalf("no volume group exists to remove: %v", executor.calls)
+	}
+}
+
 func TestLVMDiskCreateUndoesRegistrationWhenModeSettlementFails(t *testing.T) {
 	// The volume group was created, but creating the thin pool failed: the
 	// group, the physical volume and the devices-file entry must be undone
