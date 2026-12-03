@@ -415,12 +415,6 @@ func (vg *lvmVG) managedByLonghorn() bool {
 	return slices.Contains(vg.Tags, VGTag)
 }
 
-// createdUntagged reports a volume group the local data engine created before
-// it tagged them; it is tagged when its disk is registered again.
-func (vg *lvmVG) createdUntagged() bool {
-	return !vg.managedByLonghorn() && strings.HasPrefix(vg.Name, VGOpaquePrefix)
-}
-
 func queryVGs(executor lhexec.ExecuteInterface, selection string) ([]lvmVG, error) {
 	args := []string{"--noheadings", "--units", "b", "--nosuffix", "--separator", ";"}
 	if selection != "" {
@@ -756,13 +750,6 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 			// holds every entry this call listed, foreign members included.
 			rollback()
 			return nil, false, nil, grpcstatus.Error(grpccodes.Internal, err.Error())
-		}
-		if existing.createdUntagged() {
-			if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--addtag", VGTag, "--setautoactivation", "n", vgName), lhtypes.ExecuteDefaultTimeout); err != nil {
-				return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "failed to tag volume group %v: %v", vgName, err)
-			}
-			existing.Tags = append(existing.Tags, VGTag)
-			logrus.WithField("vgName", vgName).Info("Tagged a volume group created before volume groups were tagged")
 		}
 		if !existing.managedByLonghorn() {
 			// Keeping the devices listed would make the foreign volume group
