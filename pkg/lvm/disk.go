@@ -206,6 +206,10 @@ func ensureThinPool(executor lhexec.ExecuteInterface, vg *lvmVG, pool *LogicalVo
 	if pool != nil {
 		validationErr := validateThinPool(pool)
 		if validationErr == nil {
+			pool, err := ensureThinPoolActive(executor, pool)
+			if err != nil {
+				return nil, err
+			}
 			return pool, growThinPool(executor, vg, pool)
 		}
 		if err := removeThinPoolIfUnused(executor, vg.Name); err != nil {
@@ -253,6 +257,32 @@ func createThinPool(executor lhexec.ExecuteInterface, vg *lvmVG) (*LogicalVolume
 		"vgName":   vg.Name,
 	}).Info("Created local data engine thin pool")
 	return pool, nil
+}
+
+// ensureThinPoolActive activates a managed thin pool that is inactive and
+// returns its refreshed report. The kernel maintains a pool's usage only
+// while the pool is active: lvs reports an empty data_percent for an
+// inactive pool, which would be read as an empty pool and advertise the
+// disk's full capacity. Autoactivation is off for the whole volume group, so
+// after a node reboot the pool stays inactive until Longhorn activates it
+// here. Activating a pool does not activate the thin volumes inside it, so
+// detached replicas stay down.
+func ensureThinPoolActive(executor lhexec.ExecuteInterface, pool *LogicalVolume) (*LogicalVolume, error) {
+	if pool.Active {
+		return pool, nil
+	}
+	if err := activateLogicalVolume(executor, pool.VGName, pool.Name); err != nil {
+		return nil, err
+	}
+	refreshed, err := GetLogicalVolume(executor, pool.VGName, pool.Name)
+	if err != nil {
+		return nil, err
+	}
+	if refreshed == nil || !refreshed.Active {
+		return nil, errors.Errorf("thin pool %v/%v is not active after activation", pool.VGName, pool.Name)
+	}
+	logrus.WithField("vgName", pool.VGName).Info("Activated the local data engine thin pool to read its usage")
+	return refreshed, nil
 }
 
 // removeThinPoolIfUnused removes a managed thin pool that holds no thin
@@ -700,7 +730,7 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 			return nil, false, grpcstatus.Errorf(grpccodes.FailedPrecondition, "devices %v already belong to volume group %v, but %v do not; devices cannot be added to a registered volume group", strings.Join(members, DiskPathSeparator), vgName, strings.Join(toCreate, DiskPathSeparator))
 		}
 		if existing.createdUntagged() {
-			if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--addtag", VGTag, vgName), lhtypes.ExecuteDefaultTimeout); err != nil {
+			if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--addtag", VGTag, "--setautoactivation", "n", vgName), lhtypes.ExecuteDefaultTimeout); err != nil {
 				return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to tag volume group %v: %v", vgName, err)
 			}
 			existing.Tags = append(existing.Tags, VGTag)
@@ -732,7 +762,11 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 	}
 
 	vgName = newVGName()
-	args := []string{"--addtag", VGTag, vgName}
+	// Autoactivation is disabled for the whole volume group, which covers
+	// thick LVs, the thin pool and thin LVs (which cannot carry the flag
+	// individually): host boot-time autoactivation must not bring detached
+	// replicas back; ActivateAttachedLogicalVolumes reactivates selectively.
+	args := []string{"--addtag", VGTag, "--setautoactivation", "n", vgName}
 	if _, err := ops.executor.Execute(nil, "vgcreate", CommandArgs(append(args, paths...)...), lhtypes.ExecuteDefaultTimeout); err != nil {
 		rollback()
 		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to create volume group %v on %v: %v", vgName, joinDevicePaths(devices), err)
@@ -807,7 +841,10 @@ func (ops Disk) adoptVolumeGroup(name string) (vg *lvmVG, existed bool, err erro
 		undoImport()
 		return nil, false, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v contains logical volumes %v; only an empty volume group can become a local data engine disk", name, names)
 	}
-	if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--addtag", VGTag, name), lhtypes.ExecuteDefaultTimeout); err != nil {
+	// Tagging and disabling autoactivation together: an adopted volume group
+	// must not have its LVs activated by host boot-time autoactivation any
+	// more than a created one.
+	if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--addtag", VGTag, "--setautoactivation", "n", name), lhtypes.ExecuteDefaultTimeout); err != nil {
 		undoImport()
 		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to tag volume group %v: %v", name, err)
 	}
@@ -956,6 +993,9 @@ func (ops Disk) Get(req *rpc.DiskGetRequest) (*rpc.Disk, error) {
 	// reports the disk when growing fails; the pool keeps its current size
 	// and the un-grown capacity stays unreported until a refresh grows it.
 	if pool != nil && pool.IsThinPool() {
+		if pool, err = ensureThinPoolActive(ops.executor, pool); err != nil {
+			return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to activate thin pool in volume group %v: %v", vg.Name, err)
+		}
 		if growErr := growThinPool(ops.executor, vg, pool); growErr != nil {
 			logrus.WithError(growErr).WithField("vgName", vg.Name).Warn("Failed to extend the thin pool into new volume group capacity")
 		}

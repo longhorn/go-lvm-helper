@@ -379,7 +379,7 @@ func TestLVMDiskCreateFromEmptyDevices(t *testing.T) {
 		"wipefs --noheadings --parsable /dev/sdc",
 		lvmCommandPrefix("pvcreate", "/dev/sdb"),
 		lvmCommandPrefix("pvcreate", "/dev/sdc"),
-		lvmCommandPrefix("vgcreate", "--addtag", VGTag, "longhorn-vg-"),
+		lvmCommandPrefix("vgcreate", "--addtag", VGTag, "--setautoactivation", "n", "longhorn-vg-"),
 	} {
 		if !slicesContainPrefix(executor.calls, expected) {
 			t.Fatalf("expected %q, calls: %v", expected, executor.calls)
@@ -550,7 +550,7 @@ func TestLVMDiskCreateAdoptsEmptyVolumeGroup(t *testing.T) {
 	}
 	for _, expected := range []string{
 		lvmCommandPrefix("vgimportdevices", "data-vg"),
-		lvmCommandPrefix("vgchange", "--addtag", VGTag, "data-vg"),
+		lvmCommandPrefix("vgchange", "--addtag", VGTag, "--setautoactivation", "n", "data-vg"),
 	} {
 		if !slicesContainPrefix(executor.calls, expected) {
 			t.Fatalf("expected %q, calls: %v", expected, executor.calls)
@@ -924,6 +924,57 @@ func TestEnsureThinPoolGrowsIntoFreeCapacity(t *testing.T) {
 	}
 }
 
+func TestLVMDiskGetActivatesInactiveThinPool(t *testing.T) {
+	// After a node reboot the pool is inactive (autoactivation is off for the
+	// whole volume group) and lvs reports no usage for it. The refresh must
+	// activate the pool and report capacity from the refreshed usage, not
+	// treat the missing usage as an empty pool.
+	poolQuery := lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-a && lv_name="+ThinPoolName, "-o", lvmLogicalVolumeFields)
+	inactivePool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"10737418240","lv_active":"","lv_path":"","lv_tags":"","lv_attr":"twi---tz--","pool_lv":"","data_percent":""}]}]}`, ThinPoolName)
+	activePool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"10737418240","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"50.00"}]}]}`, ThinPoolName)
+	executor := &fakeExecutor{
+		outputs: map[string]string{
+			lvmPVListAllPrefix(): lvmPVLine("/dev/sdb", "longhorn-vg-a"),
+			// Free space below the thin-pool reserve, so the refresh does not
+			// also grow the pool.
+			lvmVGListPrefix("longhorn-vg-a"): "  longhorn-vg-a;VG-1;" + VGTag + ";1;107374182400;4294967296;4194304;0\n",
+			poolQuery:                        activePool,
+		},
+		outputSequences: map[string][]string{poolQuery: {inactivePool}},
+	}
+	ops := testDisk(executor)
+
+	diskInfo, err := ops.Get(&rpc.DiskGetRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
+	if err != nil {
+		t.Fatalf("DiskGet failed: %v", err)
+	}
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvchange", "-ay", "longhorn-vg-a/"+ThinPoolName)) {
+		t.Fatalf("an inactive thin pool must be activated before reading its usage: %v", executor.calls)
+	}
+	if diskInfo.TotalSize != 10737418240 || diskInfo.FreeSize != 5368709120 {
+		t.Fatalf("capacity must come from the refreshed pool usage: %+v", diskInfo)
+	}
+}
+
+func TestEnsureThinPoolActivatesInactivePool(t *testing.T) {
+	poolQuery := lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-a && lv_name="+ThinPoolName, "-o", lvmLogicalVolumeFields)
+	activePool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"10737418240","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"50.00"}]}]}`, ThinPoolName)
+	executor := &fakeExecutor{outputs: map[string]string{poolQuery: activePool}}
+	vg := &lvmVG{Name: "longhorn-vg-a", UUID: "VG-1", Size: 107374182400, Free: ThinPoolReserveBytes, ExtentSize: 4194304}
+	pool := &LogicalVolume{VGName: "longhorn-vg-a", Name: ThinPoolName, Size: 10737418240, Active: false, Attr: "twi---tz--"}
+
+	got, err := ensureThinPool(executor, vg, pool)
+	if err != nil {
+		t.Fatalf("ensureThinPool failed: %v", err)
+	}
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvchange", "-ay", "longhorn-vg-a/"+ThinPoolName)) {
+		t.Fatalf("an inactive thin pool must be activated: %v", executor.calls)
+	}
+	if !got.Active || got.DataUsagePercentage != 50 {
+		t.Fatalf("ensureThinPool must return the refreshed pool: %+v", got)
+	}
+}
+
 func TestLVMDiskCreateTagsUntaggedVolumeGroup(t *testing.T) {
 	executor := &fakeExecutor{outputs: map[string]string{
 		lvmPVListAllPrefix():             lvmPVLine("/dev/sdb", "longhorn-vg-a"),
@@ -935,8 +986,8 @@ func TestLVMDiskCreateTagsUntaggedVolumeGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiskCreate failed: %v", err)
 	}
-	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("vgchange", "--addtag", VGTag, "longhorn-vg-a")) {
-		t.Fatalf("a volume group Longhorn created before tagging must be tagged: %v", executor.calls)
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("vgchange", "--addtag", VGTag, "--setautoactivation", "n", "longhorn-vg-a")) {
+		t.Fatalf("a volume group Longhorn created before tagging must be tagged with autoactivation disabled: %v", executor.calls)
 	}
 	if diskInfo.Uuid != "VG-1" {
 		t.Fatalf("unexpected disk identity: %+v", diskInfo)

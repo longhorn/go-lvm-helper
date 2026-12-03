@@ -124,15 +124,14 @@ func (ops Instance) replicaCreate(name, diskUUID string, size int64, mode string
 			if err := validateThinPool(pool); err != nil {
 				return nil, grpcstatus.Error(grpccodes.FailedPrecondition, err.Error())
 			}
-			// LVM does not support --setautoactivation for thin volumes.
 			args = append(args, "-V", fmt.Sprintf("%vb", size), "-T", vgName+"/"+ThinPoolName)
 		} else {
 			if pool != nil {
 				return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v carries the thin pool %v; a thick replica needs a thick disk", vgName, ThinPoolName)
 			}
-			// Keep host boot-time autoactivation away from thick Longhorn LVs:
-			// detached replicas must not appear running after a node reboot.
-			args = append(args, "--setautoactivation", "n", "-L", fmt.Sprintf("%vb", size), vgName)
+			// Host boot-time autoactivation is disabled at the volume group
+			// level (see createVolumeGroup), so no per-LV flag is needed here.
+			args = append(args, "-L", fmt.Sprintf("%vb", size), vgName)
 		}
 		if _, err := ops.executor.Execute(nil, "lvcreate",
 			CommandArgs(args...), lhtypes.ExecuteDefaultTimeout); err != nil {
@@ -423,9 +422,9 @@ func activateLogicalVolume(executor lhexec.ExecuteInterface, vgName, lvName stri
 }
 
 // ActivateAttachedLogicalVolumes activates every replica LV that still
-// carries an engine attachment tag. Thick LVs are created with host
-// autoactivation off, so after a node reboot the LV of a volume that was
-// attached is inactive and would drop out of InstanceList; the manager would
+// carries an engine attachment tag. Longhorn volume groups are created with
+// host autoactivation off, so after a node reboot every LV of a volume that
+// was attached is inactive and would drop out of InstanceList; the manager would
 // then mark the engine and replica as errored with no path back short of a
 // detach. Run before the gRPC servers serve, so the manager never sees an
 // instance manager that is running while the LV it needs is inactive.

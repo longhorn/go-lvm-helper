@@ -105,8 +105,11 @@ func TestLocalReplicaInstanceCreate(t *testing.T) {
 	if resp.Status.State != "running" {
 		t.Fatalf("unexpected state %v", resp.Status.State)
 	}
-	if !executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "-n", "vol-1-r-abc", "--setautoactivation", "n", "-L", "1073741824b", "longhorn-disk-1")) {
+	if !executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "-n", "vol-1-r-abc", "-L", "1073741824b", "longhorn-disk-1")) {
 		t.Fatalf("lvcreate not called as expected: %v", executor.calls)
+	}
+	if executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "-n", "vol-1-r-abc", "--setautoactivation")) {
+		t.Fatalf("autoactivation is disabled at the volume group level, not per LV: %v", executor.calls)
 	}
 	if executor.calledWithPrefix("lvchange") || executor.calledWithPrefix("wipefs") {
 		t.Fatalf("lvcreate should synchronously activate and initialize the LV without follow-up operations: %v", executor.calls)
@@ -158,7 +161,7 @@ func TestLocalReplicaInstanceCreateThin(t *testing.T) {
 		t.Fatalf("thin LV was not created as expected: %v", executor.calls)
 	}
 	if executor.calledWithPrefix(lvmCommandPrefix("lvcreate", "-y", "-n", "vol-1-r-abc", "--setautoactivation")) {
-		t.Fatalf("thin LV creation must not use unsupported --setautoactivation: %v", executor.calls)
+		t.Fatalf("autoactivation is disabled at the volume group level, not per LV: %v", executor.calls)
 	}
 }
 
@@ -473,7 +476,7 @@ func TestLocalReplicaInstanceExpandRejectsShrink(t *testing.T) {
 }
 
 func TestActivateAttachedLogicalVolumes(t *testing.T) {
-	// After a node reboot every thick LV is inactive. Only the LV whose engine
+	// After a node reboot every LV is inactive. Only the LV whose engine
 	// tag says the volume was attached is brought back; a detached LV and the
 	// thin pool stay as they are, and an already active LV is left alone.
 	executor := &fakeInstanceExecutor{outputs: map[string]string{
