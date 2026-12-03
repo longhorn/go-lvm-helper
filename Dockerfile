@@ -10,7 +10,7 @@ ENV GOLANG_VERSION=1.26.1
 ENV ARCH=${TARGETARCH}
 ENV GOFLAGS=-mod=vendor
 
-RUN zypper -n install curl tar gzip git awk lvm2 && \
+RUN zypper -n install curl tar gzip git awk lvm2 gcc && \
     rm -rf /var/cache/zypp/*
 
 # Install Go

@@ -16,3 +16,10 @@ func TestExecutorKillsProcessGroupOnTimeout(t *testing.T) {
 		t.Fatalf("timed-out process group was not terminated promptly: %v", elapsed)
 	}
 }
+
+func TestExecutorTimeoutErrorIncludesStderr(t *testing.T) {
+	_, err := NewExecutor().Execute(nil, "/bin/sh", []string{"-c", "echo boom >&2; sleep 10"}, 100*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("the timeout error must include the command's stderr: %v", err)
+	}
+}

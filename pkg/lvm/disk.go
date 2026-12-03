@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
@@ -61,7 +62,10 @@ const (
 	// locking_dir, and the instance manager's own /run is invisible to the
 	// host, so the lock must live on the host's /run (mounted at /host) or
 	// a host-side LVM command racing Longhorn's silently loses updates.
-	lvmConfig = `devices { external_device_info_source = "none" } activation { udev_sync = 0 udev_rules = 0 } global { locking_dir = "/host/run/lock/lvm" }`
+	// activation/monitoring is off so activating a pool or LV does not
+	// register it with dmeventd, which would run its policy commands with
+	// the container's lvm.conf instead of this configuration.
+	lvmConfig = `devices { external_device_info_source = "none" } activation { udev_sync = 0 udev_rules = 0 monitoring = 0 } global { locking_dir = "/host/run/lock/lvm" }`
 )
 
 // normalizeProvisioningMode applies the API default: an unset mode means
@@ -88,6 +92,15 @@ func IsProvisioningMode(mode string) bool {
 func IsThinProvisioningMode(mode string) bool {
 	return mode == ProvisioningModeThin
 }
+
+// lvmOperationLock serializes the operations that change LVM state. Every
+// operation is a multi-command read-check-write sequence, and LVM's own
+// locking only serializes individual commands, so concurrent gRPC calls (a
+// manager retry racing the original, for instance) could interleave: a
+// rollback could remove devices-file entries a concurrent creation just
+// started using, and two engine creations could both pass the attachment
+// check and tag the same replica twice.
+var lvmOperationLock sync.Mutex
 
 type Disk struct {
 	executor       lhexec.ExecuteInterface
@@ -225,6 +238,11 @@ func ensureThinPool(executor lhexec.ExecuteInterface, vg *lvmVG, pool *LogicalVo
 			// fails with the same validation error until it is resolved.
 			logrus.WithError(validationErr).WithField("vgName", vg.Name).Warn("Keeping a thin pool that holds thin volumes but fails validation")
 			return remaining, nil
+		}
+		// lvremove released the removed pool's extents, so vg.Free is stale
+		// and the new pool would be undersized or fail the reserve check.
+		if vg, err = requireVG(executor, vg.Name); err != nil {
+			return nil, err
 		}
 	}
 	return createThinPool(executor, vg)
@@ -518,8 +536,15 @@ func (ops Disk) resolveVG(dp *diskPath) (*lvmVG, error) {
 	return vg, err
 }
 
+// errDiskPathMismatch reports a disk path whose devices only partly overlap
+// the physical volumes of the volume group they resolve to: acting on that
+// group would act on a different disk than the path names.
+var errDiskPathMismatch = errors.New("the disk path does not list exactly the devices of the volume group")
+
 // resolveDisk is resolveVG that also returns the physical volumes of the
-// volume group it found.
+// volume group it found. A device path must name exactly the volume group's
+// devices: a partial overlap wraps errDiskPathMismatch, or a subset path
+// could resolve to, and act on, another disk's volume group.
 func (ops Disk) resolveDisk(dp *diskPath) (*lvmVG, []lvmPV, error) {
 	if dp.vgName != "" {
 		vg, err := getVG(ops.executor, dp.vgName)
@@ -547,7 +572,44 @@ func (ops Disk) resolveDisk(dp *diskPath) (*lvmVG, []lvmPV, error) {
 			members = append(members, pv)
 		}
 	}
+	if mismatch := diskDevicesMismatch(dp.devices, members); mismatch != "" {
+		return nil, nil, errors.Wrapf(errDiskPathMismatch, "devices %v resolve to volume group %v, but %v", joinDevicePaths(dp.devices), vgName, mismatch)
+	}
 	return vg, members, nil
+}
+
+// diskDevicesMismatch describes how the requested devices differ from the
+// volume group's physical volumes, empty when they are exactly the same set.
+func diskDevicesMismatch(devices []diskDevice, pvs []lvmPV) string {
+	matched := make([]bool, len(pvs))
+	var missing []string
+	for _, device := range devices {
+		found := false
+		for i := range pvs {
+			if !matched[i] && findPV(pvs[i:i+1], device) != nil {
+				matched[i] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, device.path)
+		}
+	}
+	var extra []string
+	for i := range pvs {
+		if !matched[i] {
+			extra = append(extra, pvs[i].Path)
+		}
+	}
+	var parts []string
+	if len(missing) > 0 {
+		parts = append(parts, fmt.Sprintf("%v are not among its physical volumes", strings.Join(missing, DiskPathSeparator)))
+	}
+	if len(extra) > 0 {
+		parts = append(parts, fmt.Sprintf("it also spans %v", strings.Join(extra, DiskPathSeparator)))
+	}
+	return strings.Join(parts, " and ")
 }
 
 // commonVGName is the volume group the devices' physical volumes belong to,
@@ -577,6 +639,9 @@ func joinDevicePaths(devices []diskDevice) string {
 }
 
 func (ops Disk) Create(req *rpc.DiskCreateRequest) (*rpc.Disk, error) {
+	lvmOperationLock.Lock()
+	defer lvmOperationLock.Unlock()
+
 	dp, err := ops.parseDiskPath(req.DiskPath)
 	if err != nil {
 		return nil, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
@@ -588,16 +653,24 @@ func (ops Disk) Create(req *rpc.DiskCreateRequest) (*rpc.Disk, error) {
 
 	var vg *lvmVG
 	var existed bool
+	var undo func()
 	if dp.vgName != "" {
-		vg, existed, err = ops.adoptVolumeGroup(dp.vgName)
+		vg, existed, undo, err = ops.adoptVolumeGroup(dp.vgName)
 	} else {
-		vg, existed, err = ops.createVolumeGroup(dp.devices)
+		vg, existed, undo, err = ops.createVolumeGroup(dp.devices)
 	}
 	if err != nil {
 		return nil, err
 	}
 	pool, err := ops.ensureProvisioningMode(vg, mode)
 	if err != nil {
+		// A volume group this call created or adopted is undone again, so
+		// the next registration attempt starts clean instead of finding a
+		// half-registered group.
+		if undo != nil {
+			logrus.WithField("vgName", vg.Name).Warn("Undoing the disk registration after settling its provisioning mode failed")
+			undo()
+		}
 		return nil, err
 	}
 	if existed {
@@ -662,8 +735,10 @@ func (ops Disk) ensureProvisioningMode(vg *lvmVG, mode string) (*LogicalVolume, 
 // createVolumeGroup turns empty block devices into one tagged volume group.
 // Devices that already form one Longhorn volume group are returned as they
 // are, so registration is idempotent. On a partial failure the physical
-// volumes and devices-file entries this call added are removed again.
-func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool, err error) {
+// volumes and devices-file entries this call added are removed again. When a
+// volume group was created, undo removes it again, for the caller's own
+// later failures.
+func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool, undo func(), err error) {
 	paths := strings.Split(joinDevicePaths(devices), DiskPathSeparator)
 	// Only what this call changed is undone when it fails: devices already
 	// listed in the devices file may back a volume group that is in use.
@@ -681,12 +756,12 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 	// entries may back a volume group in use and must survive a rollback.
 	listed, err := ops.queryPhysicalVolumes("")
 	if err != nil {
-		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to inspect the physical volumes of %v: %v", joinDevicePaths(devices), err)
+		return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "failed to inspect the physical volumes of %v: %v", joinDevicePaths(devices), err)
 	}
 	for _, device := range devices {
 		if err := ops.addDevice(device.path); err != nil {
 			rollback()
-			return nil, false, grpcstatus.Error(grpccodes.Internal, err.Error())
+			return nil, false, nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 		}
 		if findPV(listed, device) == nil {
 			added = append(added, device.path)
@@ -696,12 +771,12 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 	pvs, err := ops.queryPhysicalVolumes("")
 	if err != nil {
 		rollback()
-		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to inspect the physical volumes of %v: %v", joinDevicePaths(devices), err)
+		return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "failed to inspect the physical volumes of %v: %v", joinDevicePaths(devices), err)
 	}
 	vgName, err := commonVGName(pvs, devices)
 	if err != nil {
 		rollback()
-		return nil, false, grpcstatus.Error(grpccodes.FailedPrecondition, err.Error())
+		return nil, false, nil, grpcstatus.Error(grpccodes.FailedPrecondition, err.Error())
 	}
 	var toCreate, members []string
 	for _, device := range devices {
@@ -717,21 +792,16 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 	}
 
 	if vgName != "" {
-		// Devices that back the volume group are never dropped from the
-		// devices file, whether or not this call listed them.
-		added = slices.DeleteFunc(added, func(path string) bool { return !slices.Contains(toCreate, path) })
 		existing, err := requireVG(ops.executor, vgName)
 		if err != nil {
+			// The volume group vanished under the call; the rollback still
+			// holds every entry this call listed, foreign members included.
 			rollback()
-			return nil, false, grpcstatus.Error(grpccodes.Internal, err.Error())
-		}
-		if len(members) != len(devices) {
-			rollback()
-			return nil, false, grpcstatus.Errorf(grpccodes.FailedPrecondition, "devices %v already belong to volume group %v, but %v do not; devices cannot be added to a registered volume group", strings.Join(members, DiskPathSeparator), vgName, strings.Join(toCreate, DiskPathSeparator))
+			return nil, false, nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 		}
 		if existing.createdUntagged() {
 			if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--addtag", VGTag, "--setautoactivation", "n", vgName), lhtypes.ExecuteDefaultTimeout); err != nil {
-				return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to tag volume group %v: %v", vgName, err)
+				return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "failed to tag volume group %v: %v", vgName, err)
 			}
 			existing.Tags = append(existing.Tags, VGTag)
 			logrus.WithField("vgName", vgName).Info("Tagged a volume group created before volume groups were tagged")
@@ -740,9 +810,27 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 			// Keeping the devices listed would make the foreign volume group
 			// and its logical volumes visible to every later LVM command.
 			ops.forgetDevices(paths)
-			return nil, false, grpcstatus.Errorf(grpccodes.FailedPrecondition, "devices %v belong to volume group %v, which Longhorn does not manage", joinDevicePaths(devices), vgName)
+			return nil, false, nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "devices %v belong to volume group %v, which Longhorn does not manage", joinDevicePaths(devices), vgName)
 		}
-		return existing, true, nil
+		// From here the volume group is Longhorn's: entries that back it are
+		// never dropped from the devices file, whether or not this call
+		// listed them.
+		added = slices.DeleteFunc(added, func(path string) bool { return !slices.Contains(toCreate, path) })
+		if len(members) != len(devices) {
+			rollback()
+			return nil, false, nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "devices %v already belong to volume group %v, but %v do not; devices cannot be added to a registered volume group", strings.Join(members, DiskPathSeparator), vgName, strings.Join(toCreate, DiskPathSeparator))
+		}
+		vgPVCount := 0
+		for _, pv := range pvs {
+			if pv.VGName == vgName {
+				vgPVCount++
+			}
+		}
+		if vgPVCount != len(members) {
+			rollback()
+			return nil, false, nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v spans more devices than the disk path %v lists", vgName, joinDevicePaths(devices))
+		}
+		return existing, true, nil, nil
 	}
 
 	// Nothing on these devices belongs to a volume group yet. Refuse any
@@ -750,13 +838,13 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 	for _, path := range toCreate {
 		if err := ops.verifyDeviceEmpty(path); err != nil {
 			rollback()
-			return nil, false, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
+			return nil, false, nil, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
 		}
 	}
 	for _, path := range toCreate {
 		if _, err := ops.executor.Execute(nil, "pvcreate", CommandArgs(path), lhtypes.ExecuteDefaultTimeout); err != nil {
 			rollback()
-			return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to create physical volume on %v: %v", path, err)
+			return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "failed to create physical volume on %v: %v", path, err)
 		}
 		created = append(created, path)
 	}
@@ -769,29 +857,38 @@ func (ops Disk) createVolumeGroup(devices []diskDevice) (vg *lvmVG, existed bool
 	args := []string{"--addtag", VGTag, "--setautoactivation", "n", vgName}
 	if _, err := ops.executor.Execute(nil, "vgcreate", CommandArgs(append(args, paths...)...), lhtypes.ExecuteDefaultTimeout); err != nil {
 		rollback()
-		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to create volume group %v on %v: %v", vgName, joinDevicePaths(devices), err)
+		return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "failed to create volume group %v on %v: %v", vgName, joinDevicePaths(devices), err)
 	}
 	vg, err = requireVG(ops.executor, vgName)
 	if err != nil {
-		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "volume group %v is absent after creation: %v", vgName, err)
+		return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "volume group %v is absent after creation: %v", vgName, err)
 	}
 	logrus.WithFields(logrus.Fields{
 		"devices": paths,
 		"vgName":  vgName,
 	}).Info("Created volume group")
-	return vg, false, nil
+	undo = func() {
+		if _, err := ops.executor.Execute(nil, "vgremove", CommandArgs("-y", vgName), lhtypes.ExecuteDefaultTimeout); err != nil {
+			logrus.WithError(err).Warnf("Failed to remove volume group %v while undoing disk registration", vgName)
+			return
+		}
+		rollback()
+	}
+	return vg, false, undo, nil
 }
 
 // adoptVolumeGroup takes over an existing volume group that holds no logical
 // volumes, importing its devices into the devices file and tagging it. A
-// volume group Longhorn already manages is returned as it is.
-func (ops Disk) adoptVolumeGroup(name string) (vg *lvmVG, existed bool, err error) {
+// volume group Longhorn already manages is returned as it is. When a volume
+// group was adopted, undo returns it to the administrator again, for the
+// caller's own later failures.
+func (ops Disk) adoptVolumeGroup(name string) (vg *lvmVG, existed bool, undo func(), err error) {
 	if !isValidLVMName(name) {
-		return nil, false, grpcstatus.Errorf(grpccodes.InvalidArgument, "disk path %v is neither a block device nor a volume group", name)
+		return nil, false, nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "disk path %v is neither a block device nor a volume group", name)
 	}
 	vg, err = getVG(ops.executor, name)
 	if err != nil {
-		return nil, false, grpcstatus.Error(grpccodes.Internal, err.Error())
+		return nil, false, nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 	}
 
 	imported := false
@@ -813,21 +910,21 @@ func (ops Disk) adoptVolumeGroup(name string) (vg *lvmVG, existed bool, err erro
 
 	if vg == nil {
 		if _, err := ops.executor.Execute(nil, "vgimportdevices", CommandArgs(name), lhtypes.ExecuteDefaultTimeout); err != nil {
-			return nil, false, grpcstatus.Errorf(grpccodes.InvalidArgument, "disk path %v is neither a block device nor a volume group: %v", name, err)
+			return nil, false, nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "disk path %v is neither a block device nor a volume group: %v", name, err)
 		}
 		imported = true
 		vg, err = getVG(ops.executor, name)
 		if err != nil {
 			undoImport()
-			return nil, false, grpcstatus.Error(grpccodes.Internal, err.Error())
+			return nil, false, nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 		}
 		if vg == nil {
 			undoImport()
-			return nil, false, grpcstatus.Errorf(grpccodes.InvalidArgument, "disk path %v is neither a block device nor a volume group", name)
+			return nil, false, nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "disk path %v is neither a block device nor a volume group", name)
 		}
 	}
 	if vg.managedByLonghorn() {
-		return vg, true, nil
+		return vg, true, nil, nil
 	}
 
 	if vg.LVCount > 0 {
@@ -839,23 +936,38 @@ func (ops Disk) adoptVolumeGroup(name string) (vg *lvmVG, existed bool, err erro
 			}
 		}
 		undoImport()
-		return nil, false, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v contains logical volumes %v; only an empty volume group can become a local data engine disk", name, names)
+		return nil, false, nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "volume group %v contains logical volumes %v; only an empty volume group can become a local data engine disk", name, names)
 	}
 	// Tagging and disabling autoactivation together: an adopted volume group
 	// must not have its LVs activated by host boot-time autoactivation any
 	// more than a created one.
 	if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--addtag", VGTag, "--setautoactivation", "n", name), lhtypes.ExecuteDefaultTimeout); err != nil {
 		undoImport()
-		return nil, false, grpcstatus.Errorf(grpccodes.Internal, "failed to tag volume group %v: %v", name, err)
+		return nil, false, nil, grpcstatus.Errorf(grpccodes.Internal, "failed to tag volume group %v: %v", name, err)
 	}
 	logrus.WithFields(logrus.Fields{
 		"imported": imported,
 		"vgName":   name,
 	}).Info("Adopted volume group")
-	return vg, false, nil
+	undo = func() {
+		// A thin pool created after the adoption would keep the group from
+		// being an empty, administrator-owned group again.
+		if err := removeThinPoolIfUnused(ops.executor, name); err != nil {
+			logrus.WithError(err).Warnf("Failed to remove the thin pool of volume group %v while undoing its adoption", name)
+		}
+		if _, err := ops.executor.Execute(nil, "vgchange", CommandArgs("--deltag", VGTag, name), lhtypes.ExecuteDefaultTimeout); err != nil {
+			logrus.WithError(err).Warnf("Failed to untag volume group %v while undoing its adoption", name)
+			return
+		}
+		undoImport()
+	}
+	return vg, false, undo, nil
 }
 
 func (ops Disk) Delete(req *rpc.DiskDeleteRequest) (*emptypb.Empty, error) {
+	lvmOperationLock.Lock()
+	defer lvmOperationLock.Unlock()
+
 	// The UUID is the disk's identity; the path only locates a disk that was
 	// registered without ever becoming ready, and may name devices that no
 	// longer exist.
@@ -904,6 +1016,16 @@ func (ops Disk) Delete(req *rpc.DiskDeleteRequest) (*emptypb.Empty, error) {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to remove volume group %v: %v", vg.Name, err)
 	}
 	for _, pv := range pvs {
+		if pv.Major < 0 {
+			// The physical volume's device is missing and vgremove -y
+			// skipped it: there is nothing to pvremove, and the devices-file
+			// entry can only go by PVID, or a returning device would show up
+			// as a fragment of the deleted volume group.
+			if err := ops.removeDeviceByPVID(pv.UUID); err != nil {
+				return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
+			}
+			continue
+		}
 		if _, err := ops.executor.Execute(nil, "pvremove", CommandArgs("-y", pv.Path), lhtypes.ExecuteDefaultTimeout); err != nil {
 			return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to remove physical volume %v: %v", pv.Path, err)
 		}
@@ -920,6 +1042,52 @@ func (ops Disk) Delete(req *rpc.DiskDeleteRequest) (*emptypb.Empty, error) {
 	return &emptypb.Empty{}, nil
 }
 
+// parseDiskPathForDeletion parses a disk path for deletion. Deletion must
+// still work when the path's devices have disappeared, so elements that are
+// no longer block devices are kept as device paths, whose entries can still
+// leave the devices file, instead of failing the parse. A single element
+// that is not a block device is a volume group name only while such a
+// volume group exists; a /dev path with no volume group behind it is a
+// vanished device, not a group.
+func (ops Disk) parseDiskPathForDeletion(path string) (*diskPath, error) {
+	dp, err := ops.parseDiskPath(path)
+	if err == nil && dp.vgName == "" {
+		return dp, nil
+	}
+	if err == nil {
+		vg, err := getVG(ops.executor, dp.vgName)
+		if err != nil {
+			return nil, err
+		}
+		if vg != nil || !strings.HasPrefix(strings.TrimSpace(path), "/dev/") {
+			return dp, nil
+		}
+	}
+	var devices []diskDevice
+	for _, element := range strings.Split(path, DiskPathSeparator) {
+		if element = strings.TrimSpace(element); element == "" {
+			continue
+		}
+		if !filepath.IsAbs(element) {
+			return nil, errors.Errorf("disk path %v is neither a block device nor a volume group name", path)
+		}
+		major, minor, found, err := ops.deviceNumbers(element)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			// The device is gone. The sentinel numbers match no physical
+			// volume, while the path can still leave the devices file.
+			major, minor = -1, -1
+		}
+		devices = append(devices, diskDevice{path: element, major: major, minor: minor})
+	}
+	if len(devices) == 0 {
+		return nil, errors.New("disk path is required")
+	}
+	return &diskPath{devices: devices}, nil
+}
+
 // resolveDiskForDeletion finds the volume group a deletion request refers to:
 // by UUID when the request carries one, otherwise by path. It returns a nil
 // volume group when nothing is left to remove, with the parsed path when the
@@ -927,7 +1095,7 @@ func (ops Disk) Delete(req *rpc.DiskDeleteRequest) (*emptypb.Empty, error) {
 func (ops Disk) resolveDiskForDeletion(req *rpc.DiskDeleteRequest) (*lvmVG, *diskPath, error) {
 	var dp *diskPath
 	if req.DiskPath != "" {
-		parsed, err := ops.parseDiskPath(req.DiskPath)
+		parsed, err := ops.parseDiskPathForDeletion(req.DiskPath)
 		if err != nil {
 			if req.DiskUuid == "" {
 				return nil, nil, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
@@ -943,6 +1111,9 @@ func (ops Disk) resolveDiskForDeletion(req *rpc.DiskDeleteRequest) (*lvmVG, *dis
 		}
 		vg, err := ops.resolveVG(dp)
 		if err != nil {
+			if errors.Is(err, errDiskPathMismatch) {
+				return nil, nil, grpcstatus.Error(grpccodes.NotFound, err.Error())
+			}
 			return nil, nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 		}
 		return vg, dp, nil
@@ -961,6 +1132,9 @@ func (ops Disk) resolveDiskForDeletion(req *rpc.DiskDeleteRequest) (*lvmVG, *dis
 	// volume group, which must not lose its devices-file entries.
 	other, err := ops.resolveVG(dp)
 	if err != nil {
+		if errors.Is(err, errDiskPathMismatch) {
+			return nil, nil, grpcstatus.Error(grpccodes.FailedPrecondition, err.Error())
+		}
 		return nil, nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 	}
 	if other != nil {
@@ -970,12 +1144,20 @@ func (ops Disk) resolveDiskForDeletion(req *rpc.DiskDeleteRequest) (*lvmVG, *dis
 }
 
 func (ops Disk) Get(req *rpc.DiskGetRequest) (*rpc.Disk, error) {
+	// Get changes LVM state too: it re-imports missing devices, grows and
+	// activates the thin pool.
+	lvmOperationLock.Lock()
+	defer lvmOperationLock.Unlock()
+
 	dp, err := ops.parseDiskPath(req.DiskPath)
 	if err != nil {
 		return nil, grpcstatus.Error(grpccodes.InvalidArgument, err.Error())
 	}
 	vg, err := ops.resolveVG(dp)
 	if err != nil {
+		if errors.Is(err, errDiskPathMismatch) {
+			return nil, grpcstatus.Error(grpccodes.NotFound, err.Error())
+		}
 		return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 	}
 	if vg == nil || !vg.managedByLonghorn() {
@@ -1033,6 +1215,9 @@ func (ops Disk) Metrics(req *rpc.DiskGetRequest) (*rpc.DiskMetricsGetReply, erro
 	}
 	vg, pvs, err := ops.resolveDisk(dp)
 	if err != nil {
+		if errors.Is(err, errDiskPathMismatch) {
+			return nil, grpcstatus.Error(grpccodes.NotFound, err.Error())
+		}
 		return nil, grpcstatus.Error(grpccodes.Internal, err.Error())
 	}
 	if vg == nil || !vg.managedByLonghorn() {
@@ -1117,16 +1302,22 @@ type lvmPV struct {
 	// the PV's device is missing.
 	Major int64
 	Minor int64
+	UUID  string
 }
 
 // lvmPVFields is the pvs report the PV helpers parse; parsePhysicalVolume
 // follows its order.
-const lvmPVFields = "pv_name,vg_name,pv_major,pv_minor"
+const lvmPVFields = "pv_name,vg_name,pv_major,pv_minor,pv_uuid"
 
 // findPV returns the PV on a device, matched by device numbers: the caller's
 // path may be an alias such as /dev/disk/by-id/..., while LVM reports pv_name
-// as its preferred name (usually the kernel name).
+// as its preferred name (usually the kernel name). A device whose numbers are
+// unknown (it has vanished) matches no PV, in particular not a PV whose own
+// device is missing.
 func findPV(pvs []lvmPV, device diskDevice) *lvmPV {
+	if device.major < 0 || device.minor < 0 {
+		return nil
+	}
 	for i := range pvs {
 		if pvs[i].Major == device.major && pvs[i].Minor == device.minor {
 			return &pvs[i]
@@ -1137,7 +1328,7 @@ func findPV(pvs []lvmPV, device diskDevice) *lvmPV {
 
 func parsePhysicalVolume(output string) (*lvmPV, error) {
 	fields := strings.Split(strings.TrimSpace(output), ";")
-	if len(fields) != 4 {
+	if len(fields) != 5 {
 		return nil, errors.Errorf("unexpected physical-volume output: %v", output)
 	}
 	return &lvmPV{
@@ -1145,6 +1336,7 @@ func parsePhysicalVolume(output string) (*lvmPV, error) {
 		VGName: strings.TrimSpace(fields[1]),
 		Major:  parseDeviceNumber(fields[2]),
 		Minor:  parseDeviceNumber(fields[3]),
+		UUID:   strings.TrimSpace(fields[4]),
 	}, nil
 }
 
@@ -1278,6 +1470,22 @@ func (ops Disk) removeDevice(devicePath string) error {
 		"devicePath":  devicePath,
 		"devicesFile": DevicesFilePath,
 	}).Info("Removed device from LVM devices file")
+	return nil
+}
+
+// removeDeviceByPVID removes a devices-file entry by the UUID of its
+// physical volume, for a PV whose device is gone and has no usable path.
+func (ops Disk) removeDeviceByPVID(pvUUID string) error {
+	if !isValidLVMUUID(pvUUID) {
+		return errors.Errorf("invalid physical volume UUID %q", pvUUID)
+	}
+	if _, err := ops.executor.Execute(nil, "lvmdevices", CommandArgs("--delpvid", pvUUID), lhtypes.ExecuteDefaultTimeout); err != nil {
+		return errors.Wrapf(err, "failed to remove physical volume %v from LVM devices file %v", pvUUID, DevicesFileName)
+	}
+	logrus.WithFields(logrus.Fields{
+		"pvUUID":      pvUUID,
+		"devicesFile": DevicesFilePath,
+	}).Info("Removed missing physical volume from LVM devices file")
 	return nil
 }
 

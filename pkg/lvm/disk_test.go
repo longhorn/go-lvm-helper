@@ -59,6 +59,9 @@ func TestCommandArgsDisableUdev(t *testing.T) {
 		`external_device_info_source = "none"`,
 		"udev_sync = 0",
 		"udev_rules = 0",
+		// dmeventd would run its policy commands with the container's
+		// lvm.conf, not this configuration.
+		"monitoring = 0",
 		// Metadata locks must be the host's, or a host-side LVM command
 		// racing Longhorn's silently loses updates.
 		`locking_dir = "/host/run/lock/lvm"`,
@@ -193,7 +196,7 @@ func lvmPVLine(path, vgName string) string {
 	if !ok {
 		panic("lvmPVLine: unknown test device " + path)
 	}
-	return fmt.Sprintf("  %s;%s;%d;%d\n", path, vgName, numbers[0], numbers[1])
+	return fmt.Sprintf("  %s;%s;%d;%d;pvid-%d-%d\n", path, vgName, numbers[0], numbers[1], numbers[0], numbers[1])
 }
 
 // lvmVGLine renders one vgs report line: a 100 GiB volume group with half of
@@ -736,6 +739,185 @@ func TestLVMDiskDeleteWithoutVolumeGroupForgetsDevices(t *testing.T) {
 	}
 	if slicesContainPrefix(executor.calls, "vgremove") || slicesContainPrefix(executor.calls, "pvremove") {
 		t.Fatalf("nothing else may run without a volume group: %v", executor.calls)
+	}
+}
+
+func TestLVMDiskGetRejectsPartialDiskPath(t *testing.T) {
+	// /dev/sdb is one of the two devices of longhorn-vg-a. A subset path must
+	// not resolve to the volume group, or Get would report another disk.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix(): lvmPVLine("/dev/sdb", "longhorn-vg-a") +
+			lvmPVLine("/dev/sdc", "longhorn-vg-a"),
+		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 0),
+	}}
+	ops := testDisk(executor)
+
+	_, err := ops.Get(&rpc.DiskGetRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("DiskGet error code = %v, want %v: %v", status.Code(err), codes.NotFound, err)
+	}
+}
+
+func TestLVMDiskDeleteRefusesPartialDiskPath(t *testing.T) {
+	// Deleting by a path that only partly overlaps another disk's volume
+	// group must not tear that volume group down or touch its devices-file
+	// entries.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix(): lvmPVLine("/dev/sdb", "longhorn-vg-a") +
+			lvmPVLine("/dev/sdc", "longhorn-vg-a"),
+		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 0),
+	}}
+	ops := testDisk(executor)
+
+	_, err := ops.Delete(&rpc.DiskDeleteRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("DiskDelete error code = %v, want %v: %v", status.Code(err), codes.NotFound, err)
+	}
+	if slicesContainPrefix(executor.calls, "vgremove") || slicesContainPrefix(executor.calls, "pvremove") || slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev")) {
+		t.Fatalf("nothing may be removed for a partial disk path: %v", executor.calls)
+	}
+}
+
+func TestLVMDiskCreateRejectsPartialDiskPath(t *testing.T) {
+	// The registered volume group spans /dev/sdb and /dev/sdc; registering
+	// /dev/sdb alone must not return it as if it were the requested disk.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix(): lvmPVLine("/dev/sdb", "longhorn-vg-a") +
+			lvmPVLine("/dev/sdc", "longhorn-vg-a"),
+		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 0),
+	}}
+	ops := testDisk(executor)
+
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "spans more devices") {
+		t.Fatalf("DiskCreate error = %v, want FailedPrecondition about the volume group spanning more devices", err)
+	}
+	if slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdb")) {
+		t.Fatalf("the member of the volume group must stay in the devices file: %v", executor.calls)
+	}
+}
+
+func TestLVMDiskDeleteCleansVanishedDevices(t *testing.T) {
+	// One device of the disk is gone; the deletion must still remove both
+	// devices-file entries instead of failing the path parse forever.
+	executor := &fakeExecutor{outputs: map[string]string{lvmPVListAllPrefix(): ""}}
+	ops := testDisk(executor)
+
+	if _, err := ops.Delete(&rpc.DiskDeleteRequest{DiskName: "disk-1", DiskPath: "/dev/sdb;/dev/vanished"}); err != nil {
+		t.Fatalf("DiskDelete failed: %v", err)
+	}
+	for _, device := range []string{"/dev/sdb", "/dev/vanished"} {
+		if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev", device)) {
+			t.Fatalf("expected %v to leave the devices file: %v", device, executor.calls)
+		}
+	}
+}
+
+func TestLVMDiskDeleteVanishedSingleDevice(t *testing.T) {
+	// A vanished /dev/sdX parses like a volume group name, but no such group
+	// exists: it must be treated as a device path so its devices-file entry
+	// still leaves, not as a group with nothing to clean up.
+	executor := &fakeExecutor{outputs: map[string]string{lvmPVListAllPrefix(): ""}}
+	ops := testDisk(executor)
+
+	if _, err := ops.Delete(&rpc.DiskDeleteRequest{DiskName: "disk-1", DiskPath: "/dev/vanished"}); err != nil {
+		t.Fatalf("DiskDelete failed: %v", err)
+	}
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev", "/dev/vanished")) {
+		t.Fatalf("expected the vanished device to leave the devices file: %v", executor.calls)
+	}
+}
+
+func TestLVMDiskDeleteSkipsMissingPhysicalVolume(t *testing.T) {
+	// vgremove -y succeeds although one physical volume's device is missing.
+	// The missing volume cannot be pvremoved, and its devices-file entry can
+	// only go by PVID.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmVGByUUIDPrefix("VG-1"):        lvmVGLineMissingPVs("longhorn-vg-a", "VG-1", VGTag, 0, 1),
+		lvmVGListPrefix("longhorn-vg-a"): lvmVGLineMissingPVs("longhorn-vg-a", "VG-1", VGTag, 0, 1),
+		lvmPVListPrefix("longhorn-vg-a"): lvmPVLine("/dev/sdb", "longhorn-vg-a") +
+			"  [unknown];longhorn-vg-a;-1;-1;Mi55in-gPVu-id00\n",
+	}}
+	ops := testDisk(executor)
+
+	if _, err := ops.Delete(&rpc.DiskDeleteRequest{DiskName: "disk-1", DiskUuid: "VG-1"}); err != nil {
+		t.Fatalf("DiskDelete failed: %v", err)
+	}
+	for _, expected := range []string{
+		lvmCommandPrefix("vgremove", "-y", "longhorn-vg-a"),
+		lvmCommandPrefix("pvremove", "-y", "/dev/sdb"),
+		lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdb"),
+		lvmCommandPrefix("lvmdevices", "--delpvid", "Mi55in-gPVu-id00"),
+	} {
+		if !slicesContainPrefix(executor.calls, expected) {
+			t.Fatalf("expected %q, calls: %v", expected, executor.calls)
+		}
+	}
+	if slicesContainPrefix(executor.calls, lvmCommandPrefix("pvremove", "-y", "[unknown]")) {
+		t.Fatalf("pvremove must not run on a missing physical volume: %v", executor.calls)
+	}
+}
+
+func TestLVMDiskCreateUndoesRegistrationWhenModeSettlementFails(t *testing.T) {
+	// The volume group was created, but creating the thin pool failed: the
+	// group, the physical volume and the devices-file entry must be undone
+	// so the next registration starts clean.
+	executor := &fakeExecutor{
+		outputs: map[string]string{
+			lvmPVListAllPrefix(): "",
+			lvmCommandPrefix("vgs", "--noheadings", "--units", "b", "--nosuffix", "--separator", ";", "--select", "vg_name=longhorn-vg-"): lvmVGLine("longhorn-vg-x", "VG-1", VGTag, 0),
+		},
+		errs: map[string]error{lvmCommandPrefix("lvcreate", "-y", "--type", "thin-pool"): fmt.Errorf("no space for the pool")},
+	}
+	ops := testDisk(executor)
+
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb", ProvisioningMode: ProvisioningModeThin})
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "no space for the pool") {
+		t.Fatalf("unexpected DiskCreate error: %v", err)
+	}
+	for _, expected := range []string{
+		lvmCommandPrefix("vgremove", "-y", "longhorn-vg-"),
+		lvmCommandPrefix("pvremove", "-y", "/dev/sdb"),
+		lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdb"),
+	} {
+		if !slicesContainPrefix(executor.calls, expected) {
+			t.Fatalf("expected %q, calls: %v", expected, executor.calls)
+		}
+	}
+}
+
+func TestEnsureThinPoolRefreshesVolumeGroupAfterRemovingInvalidPool(t *testing.T) {
+	// The invalid empty pool is removed and recreated. Without re-reading the
+	// volume group, vg.Free would not include the extents lvremove released
+	// and the new pool would be undersized or fail the reserve check.
+	invalidPool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"48318382080","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-t---","pool_lv":"","data_percent":"0.00"}]}]}`, ThinPoolName)
+	validPool := fmt.Sprintf(`{"report":[{"lv":[{"vg_name":"longhorn-vg-a","lv_name":%q,"lv_size":"48318382080","lv_active":"active","lv_path":"","lv_tags":"","lv_attr":"twi-a-tz--","pool_lv":"","data_percent":"0.00"}]}]}`, ThinPoolName)
+	poolQuery := lvmCommandPrefix("lvs", "--reportformat", "json", "--units", "b", "--nosuffix", "--select", "vg_name=longhorn-vg-a && lv_name="+ThinPoolName, "-o", lvmLogicalVolumeFields)
+	executor := &fakeExecutor{
+		outputs: map[string]string{
+			lvmLVListPrefix("longhorn-vg-a"): invalidPool,
+			lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", VGTag, 0),
+			poolQuery:                        validPool,
+		},
+		// Absent right after the removal, present again after the creation.
+		outputSequences: map[string][]string{poolQuery: {`{"report":[{"lv":[]}]}`}},
+	}
+	// Stale: the group looks too full to hold a pool until it is re-read.
+	vg := &lvmVG{Name: "longhorn-vg-a", UUID: "VG-1", Size: 107374182400, Free: 1048576, ExtentSize: 4194304}
+	pool := &LogicalVolume{VGName: "longhorn-vg-a", Name: ThinPoolName, Size: 48318382080, Active: true, Attr: "twi-a-t---"}
+
+	got, err := ensureThinPool(executor, vg, pool)
+	if err != nil {
+		t.Fatalf("ensureThinPool failed: %v", err)
+	}
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvremove", "-y", "longhorn-vg-a/"+ThinPoolName)) {
+		t.Fatalf("the invalid empty pool must be removed: %v", executor.calls)
+	}
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvcreate", "-y", "--type", "thin-pool", "-n", ThinPoolName, "-L", "48318382080b")) {
+		t.Fatalf("the pool must be recreated from the refreshed free capacity: %v", executor.calls)
+	}
+	if got == nil || got.Attr != "twi-a-tz--" {
+		t.Fatalf("ensureThinPool must return the recreated pool: %+v", got)
 	}
 }
 
