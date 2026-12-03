@@ -953,22 +953,25 @@ func TestEnsureThinPoolActivatesInactivePool(t *testing.T) {
 	}
 }
 
-func TestLVMDiskCreateTagsUntaggedVolumeGroup(t *testing.T) {
+func TestLVMDiskCreateRejectsUntaggedVolumeGroup(t *testing.T) {
+	// vgcreate adds the tag atomically, so an untagged volume group is not
+	// Longhorn's whatever its name; taking it over would present its
+	// logical volumes as replicas.
 	executor := &fakeExecutor{outputs: map[string]string{
 		lvmPVListAllPrefix():             lvmPVLine("/dev/sdb", "longhorn-vg-a"),
 		lvmVGListPrefix("longhorn-vg-a"): lvmVGLine("longhorn-vg-a", "VG-1", "", 0),
 	}}
 	ops := testDisk(executor)
 
-	diskInfo, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
-	if err != nil {
-		t.Fatalf("DiskCreate failed: %v", err)
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb"})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("an untagged volume group must be rejected, got: %v", err)
 	}
-	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("vgchange", "--addtag", VGTag, "--setautoactivation", "n", "longhorn-vg-a")) {
-		t.Fatalf("a volume group Longhorn created before tagging must be tagged with autoactivation disabled: %v", executor.calls)
+	if slicesContainPrefix(executor.calls, "vgchange") {
+		t.Fatalf("an untagged volume group must not be tagged: %v", executor.calls)
 	}
-	if diskInfo.Uuid != "VG-1" {
-		t.Fatalf("unexpected disk identity: %+v", diskInfo)
+	if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev", "/dev/sdb")) {
+		t.Fatalf("the rejected devices must leave the devices file: %v", executor.calls)
 	}
 }
 
