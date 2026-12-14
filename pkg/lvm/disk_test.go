@@ -147,8 +147,28 @@ func fakeDeviceNumbers(devPath string) (int64, int64, bool, error) {
 	return numbers[0], numbers[1], true, nil
 }
 
+// fakeDeviceHeads holds what reading the start of a device returns in tests;
+// devices without an entry read as zeroes.
+var fakeDeviceHeads = map[string][]byte{}
+
+// fakeDeviceHeadErrors makes reading the start of a device fail in tests.
+var fakeDeviceHeadErrors = map[string]error{}
+
+func fakeReadDeviceHead(devPath string, n int) ([]byte, error) {
+	if err, ok := fakeDeviceHeadErrors[devPath]; ok {
+		return nil, err
+	}
+	if head, ok := fakeDeviceHeads[devPath]; ok {
+		if len(head) > n {
+			head = head[:n]
+		}
+		return head, nil
+	}
+	return make([]byte, n), nil
+}
+
 func testDisk(executor *fakeExecutor) Disk {
-	return Disk{executor: executor, deviceNumbers: fakeDeviceNumbers}
+	return Disk{executor: executor, deviceNumbers: fakeDeviceNumbers, readDeviceHead: fakeReadDeviceHead}
 }
 
 func slicesContainPrefix(calls []string, prefix string) bool {
@@ -374,6 +394,53 @@ func TestLVMDiskCreateRejectsNonEmptyDevice(t *testing.T) {
 	}
 	if slicesContainPrefix(executor.calls, "pvcreate") || slicesContainPrefix(executor.calls, "vgcreate") {
 		t.Fatalf("no device may be labelled when one of them is not empty: %v", executor.calls)
+	}
+	for _, device := range []string{"/dev/sdb", "/dev/sdc"} {
+		if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev", device)) {
+			t.Fatalf("expected %v to leave the devices file again: %v", device, executor.calls)
+		}
+	}
+}
+
+func TestLVMDiskCreateRejectsSPDKBlobstoreDevice(t *testing.T) {
+	// wipefs knows no SPDK signature, so it reports the device as clean; only
+	// the super block magic at the start of the device gives the v2 disk away.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix():                      "",
+		"wipefs --noheadings --parsable /dev/sdb": "",
+		"wipefs --noheadings --parsable /dev/sdc": "",
+	}}
+	fakeDeviceHeads["/dev/sdc"] = []byte("SPDKBLOB")
+	t.Cleanup(func() { delete(fakeDeviceHeads, "/dev/sdc") })
+	ops := testDisk(executor)
+
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb;/dev/sdc"})
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "SPDK blobstore") {
+		t.Fatalf("DiskCreate error = %v, want InvalidArgument naming the SPDK blobstore", err)
+	}
+	if slicesContainPrefix(executor.calls, "pvcreate") || slicesContainPrefix(executor.calls, "vgcreate") {
+		t.Fatalf("no device may be labelled when one of them holds a blobstore: %v", executor.calls)
+	}
+}
+
+func TestLVMDiskCreateRejectsUnreadableDevice(t *testing.T) {
+	// A device whose start cannot be read may hold anything, an SPDK
+	// blobstore included, so creation must fail instead of labelling it.
+	executor := &fakeExecutor{outputs: map[string]string{
+		lvmPVListAllPrefix():                      "",
+		"wipefs --noheadings --parsable /dev/sdb": "",
+		"wipefs --noheadings --parsable /dev/sdc": "",
+	}}
+	fakeDeviceHeadErrors["/dev/sdc"] = fmt.Errorf("read /dev/sdc: input/output error")
+	t.Cleanup(func() { delete(fakeDeviceHeadErrors, "/dev/sdc") })
+	ops := testDisk(executor)
+
+	_, err := ops.Create(&rpc.DiskCreateRequest{DiskName: "disk-1", DiskPath: "/dev/sdb;/dev/sdc"})
+	if err == nil || !strings.Contains(err.Error(), "input/output error") {
+		t.Fatalf("DiskCreate error = %v, want the read failure", err)
+	}
+	if slicesContainPrefix(executor.calls, "pvcreate") || slicesContainPrefix(executor.calls, "vgcreate") {
+		t.Fatalf("no device may be labelled when one of them cannot be read: %v", executor.calls)
 	}
 	for _, device := range []string{"/dev/sdb", "/dev/sdc"} {
 		if !slicesContainPrefix(executor.calls, lvmCommandPrefix("lvmdevices", "--deldev", device)) {
